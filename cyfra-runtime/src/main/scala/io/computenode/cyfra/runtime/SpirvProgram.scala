@@ -1,6 +1,10 @@
 package io.computenode.cyfra.runtime
 
-import io.computenode.cyfra.core.{GProgram, Layout}
+import io.computenode.cyfra.compiler.Compiler
+import io.computenode.cyfra.core.{ExpressionProgram, GProgram, Layout}
+import io.computenode.cyfra.core.expression.Expression
+import io.computenode.cyfra.core.memory.BindingRef
+import io.computenode.cyfra.spirvtools.SpirvToolsRunner
 import io.computenode.cyfra.core.GProgram.{InitProgramLayout, ProgramDispatch, WorkDimensions}
 import io.computenode.cyfra.runtime.SpirvProgram.Operation.{Read, ReadWrite, Write}
 import io.computenode.cyfra.runtime.SpirvProgram.{Binding, ShaderLayout}
@@ -82,7 +86,7 @@ object SpirvProgram:
     * @param name
     *   Name for profiling/debugging
     */
-  private[runtime] def fromCompiled[Params, L: Layout](
+  def fromCompiled[Params, L: Layout](
     layout: InitProgramLayout => Params => L,
     dispatch: (L, Params) => ProgramDispatch,
     code: ByteBuffer,
@@ -91,16 +95,34 @@ object SpirvProgram:
     workgroupSize: WorkDimensions,
   ): SpirvProgram[Params, L] =
     val main = "main"
-    val f: L => ShaderLayout = { case layout: Product =>
-      layout.productIterator.zipWithIndex
-        .map { case (binding: GBinding[?], i) =>
+    val f: L => ShaderLayout = layout =>
+      Layout[L]
+        .toBindings(layout)
+        .zipWithIndex
+        .map: (binding, i) =>
           val op =
             if writtenBindingIndices.isEmpty then ReadWrite // Fallback for legacy code
             else if writtenBindingIndices.contains(i) then Write
             else Read
           Binding(binding, op)
-        }
-        .toSeq
         .pipe(Seq(_))
-    }
     new SpirvProgram[Params, L](layout, dispatch, workgroupSize, code, main, f, name)
+
+  /** Compiles a DSL program to SPIR-V. Needs no Vulkan device, so it can run ahead of time. */
+  def compile[Params, L: Layout](program: ExpressionProgram[Params, L], compiler: Compiler, tools: SpirvToolsRunner): SpirvProgram[Params, L] =
+    val ExpressionProgram(body, layout, dispatch, workgroupSize, programName) = program
+    val bindings = Layout[L].toBindings(Layout[L].layoutRef).toList
+    val expressions = body(Layout[L].layoutRef)
+    val compiled = compiler.compile(expressions, Compiler.Compute(bindings, workgroupSize))
+    val shaderCode = tools.processShaderCodeWithSpirvTools(compiled)
+    val writtenBindingIndices = expressions
+      .traverse(
+        {
+          case Expression.Write(binding: BindingRef[?], _, _) => Some(binding.layoutOffset)
+          case _                                              => None
+        },
+        enterFunctions = true,
+      )
+      .flatten
+      .toSet
+    fromCompiled(layout, dispatch, shaderCode, writtenBindingIndices, programName, workgroupSize)

@@ -3,7 +3,7 @@ package io.computenode.cyfra.llama.graph
 import io.computenode.cyfra.core.{Allocation, GExecution, GProgram, Layout}
 import io.computenode.cyfra.core.memory.GBinding
 import io.computenode.cyfra.dsl.{*, given}
-import io.computenode.cyfra.llama.graph.ModelGraph.Op
+import io.computenode.cyfra.llama.graph.ModelGraph.{Arg, Op, Storage}
 import io.computenode.cyfra.llama.programs.AttentionParams
 
 import java.nio.{ByteBuffer, ByteOrder}
@@ -23,7 +23,7 @@ final case class Slot(key: String, kind: Slot.Kind, length: Int, lifetime: Slot.
 
 object Slot:
   enum Kind:
-    case Half, HalfQuads, Single, Int, Position
+    case Half, HalfQuads, Single, Int, Position, Context
 
   enum Lifetime:
     /** Read-only tensor from the weight file. */
@@ -38,15 +38,21 @@ object Slot:
   val Tokens = "tokens"
   val Logits = "logits"
   val Position = "position"
+  val Context = "context"
 
 /** A model graph lowered to GPU dispatches for a fixed number of rows. */
 final case class Pipeline(rows: Int, slots: Vector[Slot], execution: GExecution[Unit, Slots, Slots], dispatches: Int)
 
-/** Lowers a [[ModelGraph]] to kernels. Kernels are cached by their parameters, so layers of equal shape share one compiled shader. */
-final class GraphCompiler(graph: ModelGraph, maxSeq: Int):
+/** Lowers a [[ModelGraph]] to kernels. Kernels are cached by their parameters, so layers of equal shape share one compiled shader.
+  *
+  * `shipped` are the kernels the model brings itself; custom ops refer to them by name.
+  */
+final class GraphCompiler(graph: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKernel] = Nil):
   import Slots.layout
 
   private val kernels = mutable.Map[Any, GProgram[?, ?]]()
+  private val shippedByName = shipped.map(k => k.name -> k).toMap
+  private val buffersByName = graph.buffers.map(b => b.name -> b).toMap
 
   /** Number of distinct shaders built so far. */
   def kernelCount: Int = kernels.size
@@ -147,6 +153,42 @@ final class GraphCompiler(graph: ModelGraph, maxSeq: Int):
         val (w, o) = (quads(weight, graph.vocabSize * width), slot(Slot.Logits, Slot.Kind.Single, graph.vocabSize, Slot.Lifetime.Pipeline))
         run(kernel(spec)(LinearKernel.buildSingle), spec)(s => LinearKernel.SingleBindings(at(w)(s), at(last)(s), at(o)(s)))
 
+      case (Op.Custom(name, args), index) =>
+        val kernel = shippedByName.getOrElse(name, throw IllegalArgumentException(s"op $index: the model ships no kernel '$name'"))
+        require(
+          args.length == kernel.bindings.length,
+          s"op $index: kernel '$name' has ${kernel.bindings.length} bindings, got ${args.length} arguments",
+        )
+        val indices = args
+          .zip(kernel.bindings)
+          .zipWithIndex
+          .map:
+            case ((arg, binding), n) =>
+              val expected = binding.size(rows, maxSeq)
+              def checked(storage: Storage, length: Int): Int =
+                require(
+                  storage == binding.storage && length == expected,
+                  s"op $index: kernel '$name' binding $n is ${binding.storage}[${binding.size}], argument $arg is $storage[$length]",
+                )
+                length
+              arg match
+                case Arg.Value(id)      => checked(Storage.Half, rows * graph.width(id)); value(id)
+                case Arg.Context        => checked(Storage.Context, 1); slot(Slot.Context, Slot.Kind.Context, 1, Slot.Lifetime.Session)
+                case Arg.Weight(tensor) =>
+                  require(!binding.size.perRow && !binding.size.perPosition, s"op $index: weight '$tensor' bound to a binding of variable size")
+                  scalars(tensor, checked(Storage.Half, expected))
+                case Arg.Buffer(buffer) =>
+                  val decl = buffersByName.getOrElse(buffer, throw IllegalArgumentException(s"op $index: undeclared buffer '$buffer'"))
+                  val kind = decl.storage match
+                    case Storage.Half   => Slot.Kind.Half
+                    case Storage.Single => Slot.Kind.Single
+                    case _              => Slot.Kind.Int
+                  val length = checked(decl.storage, decl.size(rows, maxSeq))
+                  slot(s"buffer:$buffer", kind, length, if decl.persistent then Slot.Lifetime.Session else Slot.Lifetime.Pipeline)
+        val program =
+          kernels.getOrElseUpdate(("shipped", name), ShippedKernel.program(kernel)).asInstanceOf[GProgram[ShippedKernel.Shape, ShippedKernel.Args]]
+        run(program, ShippedKernel.Shape(rows, maxSeq))(s => ShippedKernel.Args(indices.map(s.bindings)))(using program.summonLayout)
+
     Pipeline(rows, slots.values.toVector, execution, dispatches)
 
 /** Weight tensors as half floats in native byte order. */
@@ -155,14 +197,15 @@ trait WeightSource:
   def halfFloats(tensor: String): ByteBuffer
 
 /** Runs a graph incrementally: every call to [[forward]] appends positions and returns the logits of the last one. */
-final class GraphSession(graph: ModelGraph, weights: WeightSource, val maxSeq: Int)(using allocation: Allocation):
+final class GraphSession(graph: ModelGraph, weights: WeightSource, val maxSeq: Int, shipped: Seq[ShippedKernel] = Nil)(using allocation: Allocation):
   import allocation.*
   import Slots.layout
 
-  val compiler = GraphCompiler(graph, maxSeq)
+  val compiler = GraphCompiler(graph, maxSeq, shipped)
   private val shared = mutable.Map[String, GBinding[?]]()
   private val instances = mutable.Map[Int, (Pipeline, Slots, Map[String, GBinding[?]])]()
   private val positionBytes = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder())
+  private val contextBytes = ByteBuffer.allocateDirect(KernelContext.Bytes).order(ByteOrder.nativeOrder())
   private val logitBytes = ByteBuffer.allocateDirect(graph.vocabSize * 4).order(ByteOrder.nativeOrder())
   private var length = 0
 
@@ -190,6 +233,7 @@ final class GraphSession(graph: ModelGraph, weights: WeightSource, val maxSeq: I
           case Slot.Kind.Single    => GBuffer[RuntimeArray[Float32]](slot.length)
           case Slot.Kind.Int       => GBuffer[RuntimeArray[Int32]](slot.length)
           case Slot.Kind.Position  => GUniform[AttentionParams](ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder()))
+          case Slot.Kind.Context   => GUniform[KernelContext](ByteBuffer.allocateDirect(KernelContext.Bytes).order(ByteOrder.nativeOrder()))
 
   private def instance(rows: Int): (Pipeline, Slots, Map[String, GBinding[?]]) =
     instances.getOrElseUpdate(
@@ -215,6 +259,12 @@ final class GraphSession(graph: ModelGraph, weights: WeightSource, val maxSeq: I
     positionBytes.clear()
     positionBytes.putInt(length + tokens.length).putInt(length).flip()
     byKey(Slot.Position).write(positionBytes)
+    byKey
+      .get(Slot.Context)
+      .foreach: context =>
+        contextBytes.clear()
+        contextBytes.putInt(length + tokens.length).putInt(length).putInt(tokens.length).putInt(maxSeq).flip()
+        context.write(contextBytes)
 
     pipeline.execution.execute((), slots)
 
@@ -225,6 +275,13 @@ final class GraphSession(graph: ModelGraph, weights: WeightSource, val maxSeq: I
     logitBytes.asFloatBuffer().get(logits)
     length += tokens.length
     logits
+
+  /** Reads back an intermediate value of the most recent [[forward]] call with `rows` rows, as `[rows, width]`. For debugging. */
+  def value(rows: Int, id: Int): Array[Float] =
+    val bytes = ByteBuffer.allocateDirect(rows * graph.width(id) * 2).order(ByteOrder.nativeOrder())
+    instance(rows)._3(s"value:$id").read(bytes)
+    bytes.rewind()
+    Array.fill(rows * graph.width(id))(java.lang.Float.float16ToFloat(bytes.getShort()))
 
   /** Greedy continuation of `prompt`. */
   def generate(prompt: Array[Int], count: Int, onToken: Int => Unit = _ => ()): Array[Int] =

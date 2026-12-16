@@ -1,7 +1,7 @@
 package io.computenode.cyfra.llama
 
 import io.computenode.cyfra.llama.gguf.GGUFReader
-import io.computenode.cyfra.llama.graph.{GgufWeights, GraphSession, ModelGraph}
+import io.computenode.cyfra.llama.graph.{GgufWeights, GraphSession, ModelGraph, ModelPackage}
 import io.computenode.cyfra.llama.graph.models.Models
 import io.computenode.cyfra.runtime.VkCyfraRuntime
 import munit.FunSuite
@@ -16,7 +16,8 @@ import scala.concurrent.duration.*
   *   - LLAMA_MODEL_PATH: GGUF file with F16 weights
   *   - LLAMA_REF_JSON: llama.cpp output with `"prompt_tokens": [...]` and `"greedy": [...]`; `<name>.logits.f32` next to it holds the reference
   *     logits after the prompt
-  *   - LLAMA_GRAPH: optional graph text file; when absent the graph is built from the GGUF metadata
+  *   - LLAMA_PACKAGE: optional directory with a model package (graph and shipped kernels)
+  *   - LLAMA_GRAPH: optional graph text file; when neither is given the graph is built from the GGUF metadata
   *   - LLAMA_MAX_SEQ_LEN: optional (default 64)
   */
 class GraphReferenceTest extends FunSuite:
@@ -46,18 +47,20 @@ class GraphReferenceTest extends FunSuite:
 
     val gguf = GGUFReader.read(Paths.get(modelPath))
     try
-      val graph = sys.env.get("LLAMA_GRAPH") match
-        case Some(file) => ModelGraph.Text.read(Files.readString(Paths.get(file)))
-        case None       => Models.graphFor(gguf)
-      println(s"graph '${graph.name}': ${graph.ops.length} ops, ${graph.widths.length} values")
+      val pkg = (sys.env.get("LLAMA_PACKAGE"), sys.env.get("LLAMA_GRAPH")) match
+        case (Some(directory), _) => ModelPackage.read(Paths.get(directory))
+        case (_, Some(file))      => ModelPackage(ModelGraph.Text.read(Files.readString(Paths.get(file))), Vector.empty)
+        case _                    => ModelPackage(Models.graphFor(gguf), Vector.empty)
+      val graph = pkg.graph
+      println(s"graph '${graph.name}': ${graph.ops.length} ops, ${graph.widths.length} values, ${pkg.kernels.length} shipped kernels")
 
       VkCyfraRuntime.using:
         summon[VkCyfraRuntime].withAllocation: allocation =>
           given io.computenode.cyfra.core.Allocation = allocation
-          val session = GraphSession(graph, GgufWeights(gguf), maxSeqLen)
+          val session = GraphSession(graph, GgufWeights(gguf), maxSeqLen, pkg.kernels)
 
           val t0 = System.nanoTime()
-          val logits = session.forward(promptTokens)
+          var logits = session.forward(promptTokens)
           val prefillMs = (System.nanoTime() - t0) / 1e6
           val maxDiff = logits.indices.map(i => math.abs(logits(i) - referenceLogits(i))).max
           val scale = referenceLogits.map(math.abs).max
@@ -66,31 +69,29 @@ class GraphReferenceTest extends FunSuite:
           println(s"top-5 engine   : ${logits.zipWithIndex.sortBy(-_._1).take(5).map(_._2).mkString(" ")}")
           println(s"top-5 reference: ${referenceLogits.zipWithIndex.sortBy(-_._1).take(5).map(_._2).mkString(" ")}")
 
-          session.reset()
-          val warm = System.nanoTime()
-          session.forward(promptTokens)
-          println(f"prefill again (shaders cached): ${(System.nanoTime() - warm) / 1e6}%.0f ms")
-          session.reset()
-
-          val start = System.nanoTime()
-          var decodeStart = 0L
-          var produced = 0
-          val generated = session.generate(
-            promptTokens,
-            expected.length,
-            _ =>
-              if produced == 0 then decodeStart = System.nanoTime()
-              produced += 1,
-          )
-          val seconds = (System.nanoTime() - start) / 1e9
+          // the first single-row call builds the decode pipeline, so it is timed separately
+          val generated = new Array[Int](expected.length)
+          var firstStepMs = 0.0
+          var decodeStart = System.nanoTime()
+          for i <- generated.indices do
+            generated(i) = GraphSession.argmax(logits)
+            if i < generated.length - 1 then logits = session.forward(Array(generated(i)))
+            if i == 0 then
+              firstStepMs = (System.nanoTime() - decodeStart) / 1e6
+              decodeStart = System.nanoTime()
           val decodeSeconds = (System.nanoTime() - decodeStart) / 1e9
           val matching = generated.zip(expected).takeWhile(_ == _).length
           println(s"expected : ${expected.mkString(" ")}")
           println(s"generated: ${generated.mkString(" ")}")
           println(s"matching prefix: $matching / ${expected.length}")
-          println(
-            f"generation: ${expected.length / seconds}%.2f tok/s including prefill, decode only ${(expected.length - 1) / decodeSeconds}%.2f tok/s",
-          )
+          println(f"decode: ${(expected.length - 2) / decodeSeconds}%.2f tok/s (first step, with pipeline creation: $firstStepMs%.0f ms)")
+
+          if promptTokens.length <= 64 then
+            session.reset()
+            val warm = System.nanoTime()
+            session.forward(promptTokens)
+            println(f"prefill again (shaders cached): ${(System.nanoTime() - warm) / 1e6}%.0f ms")
+
           val decode = session.pipelineFor(1)
           println(
             s"decode pipeline: ${decode.dispatches} dispatches, ${decode.slots.length} bindings; distinct shaders: ${session.compiler.kernelCount}",
