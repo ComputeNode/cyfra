@@ -15,3 +15,4 @@ object BuildInVariable:
   case object SubgroupId extends BuildInVariable[UInt32]
   case object SubgroupLocalInvocationId extends BuildInVariable[UInt32]
   case object SubgroupSize extends BuildInVariable[UInt32]
+  case object NumSubgroups extends BuildInVariable[UInt32]

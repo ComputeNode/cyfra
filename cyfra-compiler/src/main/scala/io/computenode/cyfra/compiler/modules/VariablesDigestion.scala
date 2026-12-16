@@ -80,8 +80,9 @@ class VariablesDigestion extends StandardCompilationModule:
                 case BuildInVariable.SubgroupId                => BuiltIn.SubgroupId
                 case BuildInVariable.SubgroupLocalInvocationId => BuiltIn.SubgroupLocalInvocationId
                 case BuildInVariable.SubgroupSize              => BuiltIn.SubgroupSize
+                case BuildInVariable.NumSubgroups              => BuiltIn.NumSubgroups
                 case other                                     => throw IllegalArgumentException(s"Unsupported builtin $other")
-              if Set(BuiltIn.SubgroupId, BuiltIn.SubgroupLocalInvocationId, BuiltIn.SubgroupSize).contains(builtin) then
+              if Set(BuiltIn.SubgroupId, BuiltIn.SubgroupLocalInvocationId, BuiltIn.SubgroupSize, BuiltIn.NumSubgroups).contains(builtin) then
                 Ctx.enableCapability(Capability.GroupNonUniform)
               decorations.append(IR.SvInst(Op.OpDecorate, List(res, Decoration.BuiltIn, builtin)))
               res

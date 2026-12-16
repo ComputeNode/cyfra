@@ -64,8 +64,7 @@ object Layout:
           val resolvedParamType = paramType match
             case AppliedType(base, args) =>
               val resolvedArgs = args.map: arg =>
-                if arg.typeSymbol.isTypeParam then
-                  layoutType.typeArgs.find(_.typeSymbol.name == arg.typeSymbol.name).getOrElse(arg)
+                if arg.typeSymbol.isTypeParam then layoutType.typeArgs.find(_.typeSymbol.name == arg.typeSymbol.name).getOrElse(arg)
                 else arg
               AppliedType(base, resolvedArgs)
             case other => other
@@ -81,7 +80,7 @@ object Layout:
     val fields: List[(String, TypeRepr)] = layoutSymbol.caseFields
       .map(_.tree)
       .map:
-        case ValDef(name, tpe, _) => (name, tpe.tpe)
+        case ValDef(name, tpe, _) => (name, tpe.tpe.dealias)
       .zipWithIndex
       .map:
         case ((name, tpe), idx) =>

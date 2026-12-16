@@ -58,6 +58,18 @@ class WorkgroupPrimitivesTest extends munit.FunSuite:
       GIO.write(layout.output.focus(_.at(GIO.invocationId)), GIO.branch(correct, Int32(1), Int32(0)))
     assertEquals(result.toSeq, Seq.fill(256)(1))
 
+  test("elected invocations publish one partial result per subgroup"):
+    val result = run: layout =>
+      val shared = SharedVariable[SizedArray[Int32, 128]]()
+      val subgroupCount = GIO.eval(GIO.subgroupAdd(Int32(1)))
+      GIO.when(GIO.subgroupElect):
+        GIO.write(shared.focus(_.at(GIO.subgroupId)), subgroupCount)
+      GIO.barrier
+      val total = GIO.foldRepeat[Int32](GIO.numSubgroups, Int32(0)): (i, acc) =>
+        acc + GIO.read(shared.focus(_.at(i)))
+      GIO.write(layout.output.focus(_.at(GIO.invocationId)), total)
+    assertEquals(result.toSeq, Seq.fill(256)(128))
+
   test("nested unrolled folds preserve independent index and accumulator values"):
     val result = run: layout =>
       val base = GIO.eval(GIO.invocationId * 3 + 1)
