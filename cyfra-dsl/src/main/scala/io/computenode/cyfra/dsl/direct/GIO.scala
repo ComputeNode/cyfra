@@ -186,6 +186,12 @@ object GIO:
   def subgroupLocalInvocationId(using GIO): Int32 = Int32(read(io.computenode.cyfra.core.memory.BuildInVariable.SubgroupLocalInvocationId))
   def subgroupSize(using GIO): Int32 = Int32(read(io.computenode.cyfra.core.memory.BuildInVariable.SubgroupSize))
 
+  /** Number of subgroups in the current workgroup. */
+  def numSubgroups(using GIO): Int32 = Int32(read(io.computenode.cyfra.core.memory.BuildInVariable.NumSubgroups))
+
+  /** True for exactly one active invocation of each subgroup. */
+  def subgroupElect(using GIO): Bool = op[Bool](Operator.SubgroupElect)
+
   def barrier(using GIO): Unit = op[Unit](Operator.WorkgroupBarrier)
   def subgroupAdd[A <: NumericalType: Value](value: A)(using GIO): A = op(Operator.SubgroupAdd, value)
   def subgroupInclusiveAdd[A <: NumericalType: Value](value: A)(using GIO): A =

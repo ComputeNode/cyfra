@@ -48,6 +48,7 @@ class WorkgroupOperations extends FunctionCompilationModule:
         case Operator.SubgroupBroadcastFirst => (Op.OpGroupNonUniformBroadcastFirst, Capability.GroupNonUniformBallot, Nil)
         case Operator.SubgroupShuffle        => (Op.OpGroupNonUniformShuffle, Capability.GroupNonUniformShuffle, Nil)
         case Operator.SubgroupShuffleXor     => (Op.OpGroupNonUniformShuffleXor, Capability.GroupNonUniformShuffle, Nil)
+        case Operator.SubgroupElect          => (Op.OpGroupNonUniformElect, Capability.GroupNonUniform, Nil)
         case other                           => throw IllegalArgumentException(s"Unsupported subgroup operation $other")
       Ctx.enableCapability(capability)
       IRs(IR.SvRef[a](code, Ctx.getType(x.v), scope :: group ::: x.args))
@@ -55,6 +56,7 @@ class WorkgroupOperations extends FunctionCompilationModule:
 
   private def isSubgroup(op: Operator): Boolean = op match
     case Operator.SubgroupAdd | Operator.SubgroupInclusiveAdd | Operator.SubgroupExclusiveAdd | Operator.SubgroupMin | Operator.SubgroupMax |
-        Operator.SubgroupBroadcast | Operator.SubgroupBroadcastFirst | Operator.SubgroupShuffle | Operator.SubgroupShuffleXor =>
+        Operator.SubgroupBroadcast | Operator.SubgroupBroadcastFirst | Operator.SubgroupShuffle | Operator.SubgroupShuffleXor |
+        Operator.SubgroupElect =>
       true
     case _ => false

@@ -177,3 +177,4 @@ object Operator:
   case object SubgroupBroadcastFirst extends Operator1
   case object SubgroupShuffle extends Operator2
   case object SubgroupShuffleXor extends Operator2
+  case object SubgroupElect extends Operator0

@@ -64,8 +64,7 @@ object Layout:
           val resolvedParamType = paramType match
             case AppliedType(base, args) =>
               val resolvedArgs = args.map: arg =>
-                if arg.typeSymbol.isTypeParam then
-                  layoutType.typeArgs.find(_.typeSymbol.name == arg.typeSymbol.name).getOrElse(arg)
+                if arg.typeSymbol.isTypeParam then layoutType.typeArgs.find(_.typeSymbol.name == arg.typeSymbol.name).getOrElse(arg)
                 else arg
               AppliedType(base, resolvedArgs)
             case other => other
@@ -78,34 +77,14 @@ object Layout:
         Apply(Apply(readyConstructor, args), implicitArgs).asExprOf[T]
       else Apply(readyConstructor, args).asExprOf[T]
 
-    val fields: List[(String, TypeRepr)] = layoutSymbol.caseFields
-      .map(_.tree)
-      .map:
-        case ValDef(name, tpe, _) => (name, tpe.tpe)
-      .zipWithIndex
-      .map:
-        case ((name, tpe), idx) =>
-          val resolvedType =
-            if tpe.typeSymbol.isTypeParam then
-              layoutType.typeArgs
-                .find(_.typeSymbol.name == tpe.typeSymbol.name)
-                .orElse(if idx < layoutType.typeArgs.size then Some(layoutType.typeArgs(idx)) else None)
-                .getOrElse(tpe)
-            else tpe
-
-          resolvedType match
-            case AppliedType(t, List(arg)) =>
-              val resolvedArg =
-                if arg.typeSymbol.isTypeParam then
-                  layoutType.typeArgs
-                    .find(_.typeSymbol.name == arg.typeSymbol.name)
-                    .getOrElse(arg)
-                else arg
-              (name, AppliedType(t, List(resolvedArg)))
-            case _ =>
-              report.errorAndAbort(
-                s"All fields of a Layout must be of type GBuffer or GUniform, found: ${layoutType.show}.$name (resolved to: ${resolvedType.show})",
-              )
+    // Field types as seen from the applied layout type, so that type parameters are substituted at any depth (GBuffer[RuntimeArray[A]]).
+    val fields: List[(String, TypeRepr)] = layoutSymbol.caseFields.map: field =>
+      layoutType.memberType(field).widenByName.dealias match
+        case tpe @ AppliedType(_, List(_)) => (field.name, tpe)
+        case other                         =>
+          report.errorAndAbort(
+            s"All fields of a Layout must be of type GBuffer or GUniform, found: ${layoutType.show}.${field.name} (resolved to: ${other.show})",
+          )
 
     '{
       new Layout[T] {

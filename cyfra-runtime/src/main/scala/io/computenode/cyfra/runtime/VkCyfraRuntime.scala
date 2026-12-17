@@ -3,8 +3,6 @@ package io.computenode.cyfra.runtime
 import io.computenode.cyfra.compiler.Compiler
 import io.computenode.cyfra.core.GProgram.InitProgramLayout
 import io.computenode.cyfra.core.{Allocation, CyfraRuntime, ExpressionProgram, GExecution, GProgram, Layout}
-import io.computenode.cyfra.core.expression.Expression
-import io.computenode.cyfra.core.memory.BindingRef
 import io.computenode.cyfra.spirvtools.SpirvToolsRunner
 import io.computenode.cyfra.vulkan.VulkanContext
 import io.computenode.cyfra.vulkan.compute.ComputePipeline
@@ -32,26 +30,13 @@ class VkCyfraRuntime(spirvToolsRunner: SpirvToolsRunner = SpirvToolsRunner()) ex
       case _                               => throw new IllegalArgumentException(s"Unsupported program type: ${program.getClass.getName}")
 
     gProgramCache.update(program, spirvProgram)
-    shaderCache.getOrElseUpdate(spirvProgram.shaderHash, VkShader(spirvProgram, program.name)).asInstanceOf[VkShader[L]]
+    // The pipeline is shared by everything the hash covers. How a layout value maps to bindings belongs to the program that asks:
+    // programs with different layout types can compile to the same shader.
+    val pipeline = shaderCache.getOrElseUpdate(spirvProgram.shaderHash, VkShader(spirvProgram, program.name)).underlying
+    VkShader(pipeline, spirvProgram.shaderBindings)
 
   private def compile[Params, L: Layout](program: ExpressionProgram[Params, L]): SpirvProgram[Params, L] =
-    val ExpressionProgram(body, layout, dispatch, workgroupSize, programName) = program
-    val bindings = Layout[L].toBindings(Layout[L].layoutRef).toList
-    val config = Compiler.Compute(bindings, workgroupSize)
-    val expressions = body(Layout[L].layoutRef)
-    val compiled = compiler.compile(expressions, config)
-    val optimizedShaderCode = spirvToolsRunner.processShaderCodeWithSpirvTools(compiled)
-    val writtenBindingIndices = expressions
-      .traverse(
-        {
-          case Expression.Write(binding: BindingRef[?], _, _) => Some(binding.layoutOffset)
-          case _                                              => None
-        },
-        enterFunctions = true,
-      )
-      .flatten
-      .toSet
-    SpirvProgram.fromCompiled(layout, dispatch, optimizedShaderCode, writtenBindingIndices, programName, workgroupSize)
+    SpirvProgram.compile(program, compiler, spirvToolsRunner)
 
   override def withAllocation(f: Allocation => Unit): Unit =
     context.withThreadContext: threadContext =>

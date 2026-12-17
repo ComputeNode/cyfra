@@ -43,7 +43,7 @@ case class ExpressionBlock[A](result: Expression[A], body: List[Expression[?]]):
         case Expression.Operation(
               Operator.WorkgroupBarrier | Operator.SubgroupAdd | Operator.SubgroupInclusiveAdd | Operator.SubgroupExclusiveAdd |
               Operator.SubgroupMin | Operator.SubgroupMax | Operator.SubgroupBroadcast | Operator.SubgroupBroadcastFirst | Operator.SubgroupShuffle |
-              Operator.SubgroupShuffleXor,
+              Operator.SubgroupShuffleXor | Operator.SubgroupElect,
               _,
             ) =>
           break(None)
