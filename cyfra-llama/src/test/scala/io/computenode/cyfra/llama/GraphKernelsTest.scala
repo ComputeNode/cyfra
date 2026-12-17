@@ -107,12 +107,14 @@ class GraphKernelsTest extends FunSuite:
       x(idx) / math.sqrt(group.map(v => v.toDouble * v).sum / size + eps) * w(idx % size)
     val spec = RmsNormKernel.Spec(groups, size, eps)
     val error = withAllocation:
-      val allocation = summon[Allocation]
+      val allocation: Allocation = summon[Allocation]
       import allocation.*
       val result = GBuffer[RuntimeArray[Float16]](groups * size)
-      RmsNormKernel
-        .build(spec)
-        .execute(spec, RmsNormKernel.Bindings(GBuffer[RuntimeArray[Float16]](halfBuffer(x)), GBuffer[RuntimeArray[Float16]](halfBuffer(w)), result))
+      val program = RmsNormKernel.build[Float16, Float16](spec)
+      given Layout[RmsNormKernel.Bindings[Float16, Float16]] = program.summonLayout
+      val bindings =
+        RmsNormKernel.Bindings[Float16, Float16](GBuffer[RuntimeArray[Float16]](halfBuffer(x)), GBuffer[RuntimeArray[Float16]](halfBuffer(w)), result)
+      program.execute(spec, bindings)
       val buf = bytes(groups * size * 2)
       result.read(buf)
       relativeError(readHalf(buf), reference)

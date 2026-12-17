@@ -30,7 +30,10 @@ class VkCyfraRuntime(spirvToolsRunner: SpirvToolsRunner = SpirvToolsRunner()) ex
       case _                               => throw new IllegalArgumentException(s"Unsupported program type: ${program.getClass.getName}")
 
     gProgramCache.update(program, spirvProgram)
-    shaderCache.getOrElseUpdate(spirvProgram.shaderHash, VkShader(spirvProgram, program.name)).asInstanceOf[VkShader[L]]
+    // The pipeline is shared by everything the hash covers. How a layout value maps to bindings belongs to the program that asks:
+    // programs with different layout types can compile to the same shader.
+    val pipeline = shaderCache.getOrElseUpdate(spirvProgram.shaderHash, VkShader(spirvProgram, program.name)).underlying
+    VkShader(pipeline, spirvProgram.shaderBindings)
 
   private def compile[Params, L: Layout](program: ExpressionProgram[Params, L]): SpirvProgram[Params, L] =
     SpirvProgram.compile(program, compiler, spirvToolsRunner)

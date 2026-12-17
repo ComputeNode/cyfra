@@ -85,6 +85,12 @@ class ShippedKernelTest extends FunSuite:
     g.logits(Gemma3.Attention.emit(g, "a", e, k, v, shape), "table")
     val pkg = throughFiles(ModelPackage(g.result, Gemma3.Attention.kernels(shape)))
 
+    // the same model with the window as a parameter of the engine's attention generator instead of shipped kernels
+    val p = ModelGraph.Builder("windowed", vocab)
+    val pe = p.embedding("table", width)
+    p.logits(p.attention(pe, p.linear(pe, "wk", headSize), p.linear(pe, "wv", headSize), heads, kvHeads = 1, window), "table")
+    val parametric = ModelGraph.Text.read(ModelGraph.Text.write(p.result))
+
     val table = random(vocab * width, 1)
     val wk = random(headSize * width, 2)
     val wv = random(headSize * width, 3)
@@ -107,15 +113,20 @@ class ShippedKernelTest extends FunSuite:
 
     val windowed = reference(window)
     val unlimited = reference(tokens.length)
-    val errors = withAllocation:
-      val session = GraphSession(pkg.graph, MemoryWeights(Map("table" -> table, "wk" -> wk, "wv" -> wv)), maxSeq, pkg.kernels)
-      // five positions at once, then one at a time: the same shader serves both row counts
-      val first = session.forward(tokens.take(5))
-      val rest = tokens.drop(5).map(t => session.forward(Array(t)))
+    val (errors, parametricErrors) = withAllocation:
+      val weights = MemoryWeights(Map("table" -> table, "wk" -> wk, "wv" -> wv))
+      // five positions at once, then one at a time
+      def run(session: GraphSession): Seq[Double] =
+        val first = session.forward(tokens.take(5))
+        val rest = tokens.drop(5).map(t => session.forward(Array(t)))
+        (first +: rest.toSeq).zipWithIndex.map((logits, i) => relativeError(logits, windowed(4 + i)))
+      val session = GraphSession(pkg.graph, weights, maxSeq, pkg.kernels)
+      val shippedErrors = run(session)
       // built-in kernels are specialised per row count (embedding, projection and last-row twice, logits once); shipped ones are not
       assertEquals(session.compiler.kernelCount, 3 + 7)
-      (first +: rest.toSeq).zipWithIndex.map((logits, i) => relativeError(logits, windowed(4 + i)))
+      (shippedErrors, run(GraphSession(parametric, weights, maxSeq)))
     assert(errors.max < 2e-2, s"errors per call: ${errors.mkString(", ")}")
+    assert(parametricErrors.max < 2e-2, s"errors per call with a window parameter: ${parametricErrors.mkString(", ")}")
     // the test would not notice a missing window unless the window changes the result
     val windowEffect = relativeError(unlimited.last.map(_.toFloat), windowed.last)
     assert(windowEffect > 0.1, s"window changes the result by only $windowEffect")
@@ -127,7 +138,7 @@ class ShippedKernelTest extends FunSuite:
     val tokens = Array(1, 7, 12)
     val scale = 40000.0f
 
-    def graph(shipped: Boolean): ModelGraph =
+    def graph(shipped: Boolean, precision: ModelGraph.Precision = ModelGraph.Precision.Half): ModelGraph =
       val g = ModelGraph.Builder("residual", vocab)
       val e = g.embedding("table", dim, scale)
       if shipped then
@@ -137,7 +148,7 @@ class ShippedKernelTest extends FunSuite:
         g.custom(Gemma3.Residual.Add, x, Arg.Value(e))
         g.custom(Gemma3.Residual.Norm, x, Arg.Weight("weight"), Arg.Value(out))
         g.logits(out, "table")
-      else g.logits(g.rmsNorm(g.add(e, e), "weight", 1e-6f), "table")
+      else g.logits(g.rmsNorm(g.add(e, e, precision), "weight", 1e-6f), "table")
       g.result
 
     val last = Array.tabulate(dim)(d => 2.0 * roundHalf(table(tokens.last * dim + d) * scale))
@@ -146,8 +157,14 @@ class ShippedKernelTest extends FunSuite:
     val expected = Array.tabulate(vocab)(t => (0 until dim).map(d => table(t * dim + d) * normalised(d)).sum)
 
     val pkg = throughFiles(ModelPackage(graph(shipped = true), Gemma3.Residual.kernels(dim, 1e-6f)))
-    val (viaShipped, viaHalf) = withAllocation:
+    val (viaShipped, viaHalf, viaPrecision) = withAllocation:
       val weights = MemoryWeights(Map("table" -> table, "weight" -> weight))
-      (GraphSession(pkg.graph, weights, 8, pkg.kernels).forward(tokens), GraphSession(graph(shipped = false), weights, 8).forward(tokens))
+      (
+        GraphSession(pkg.graph, weights, 8, pkg.kernels).forward(tokens),
+        GraphSession(graph(shipped = false), weights, 8).forward(tokens),
+        GraphSession(graph(shipped = false, ModelGraph.Precision.Single), weights, 8).forward(tokens),
+      )
     assert(relativeError(viaShipped, expected) < 1e-2, s"error ${relativeError(viaShipped, expected)}")
+    // the same, asked for as a property of the value instead of with shipped kernels
+    assert(relativeError(viaPrecision, expected) < 1e-2, s"error ${relativeError(viaPrecision, expected)}")
     assert(viaHalf.exists(v => !v.isFinite), "half-float values were expected to overflow")

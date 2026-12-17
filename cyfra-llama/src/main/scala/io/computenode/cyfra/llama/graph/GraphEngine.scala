@@ -3,7 +3,7 @@ package io.computenode.cyfra.llama.graph
 import io.computenode.cyfra.core.{Allocation, GExecution, GProgram, Layout}
 import io.computenode.cyfra.core.memory.GBinding
 import io.computenode.cyfra.dsl.{*, given}
-import io.computenode.cyfra.llama.graph.ModelGraph.{Arg, Op, Storage}
+import io.computenode.cyfra.llama.graph.ModelGraph.{Arg, Op, Precision, Storage}
 import io.computenode.cyfra.llama.programs.AttentionParams
 
 import java.nio.{ByteBuffer, ByteOrder}
@@ -47,8 +47,11 @@ final case class Pipeline(rows: Int, slots: Vector[Slot], execution: GExecution[
   *
   * `shipped` are the kernels the model brings itself; custom ops refer to them by name.
   */
-final class GraphCompiler(graph: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKernel] = Nil):
+final class GraphCompiler(source: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKernel] = Nil):
   import Slots.layout
+
+  /** The graph that is lowered: the source with chains of element-wise steps merged. */
+  val graph: ModelGraph = source.fused
 
   private val kernels = mutable.Map[Any, GProgram[?, ?]]()
   private val shippedByName = shipped.map(k => k.name -> k).toMap
@@ -72,7 +75,16 @@ final class GraphCompiler(graph: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKe
         case None => slots(key) = Slot(key, kind, length, lifetime)
       slots.keysIterator.indexOf(key)
 
-    def value(id: Int): Int = slot(s"value:$id", Slot.Kind.Half, rows * graph.width(id), Slot.Lifetime.Pipeline)
+    def value(id: Int): Int =
+      val kind = graph.precision(id) match
+        case Precision.Half   => Slot.Kind.Half
+        case Precision.Single => Slot.Kind.Single
+      slot(s"value:$id", kind, rows * graph.width(id), Slot.Lifetime.Pipeline)
+
+    /** A value for a kernel that only exists for half floats. */
+    def half(id: Int, op: String): Int =
+      require(graph.precision(id) == Precision.Half, s"$op: value $id is single precision, which this op does not accept")
+      value(id)
     def scalars(tensor: String, length: Int): Int = slot(s"weight:$tensor", Slot.Kind.Half, length, Slot.Lifetime.Weight(tensor))
     def quads(tensor: String, length: Int): Int = slot(s"weight4:$tensor", Slot.Kind.HalfQuads, length / 4, Slot.Lifetime.Weight(tensor))
     val position = slot(Slot.Position, Slot.Kind.Position, 1, Slot.Lifetime.Session)
@@ -83,26 +95,24 @@ final class GraphCompiler(graph: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKe
       execution = execution.addProgram[S, Unit, L, GProgram[S, L]](program)(_ => spec, bind)
       dispatches += 1
 
-    def binary(function: BinaryKernel.Function, a: Int, b: Int, out: Int): Unit =
-      val spec = BinaryKernel.Spec(rows * graph.width(out), function)
-      val (ai, bi, o) = (value(a), value(b), value(out))
-      run(kernel(spec)(BinaryKernel.build), spec)(s => BinaryKernel.Bindings(at(ai)(s), at(bi)(s), at(o)(s)))
+    def rmsNorm[A, B](spec: RmsNormKernel.Spec, in: Int, weight: Int, out: Int)(using a: Element[A], b: Element[B]): Unit =
+      val program = kernel(spec, s"${a.precision}>${b.precision}")(RmsNormKernel.build[A, B])
+      run(program, spec)(s => RmsNormKernel.Bindings[A, B](at(in)(s), at(weight)(s), at(out)(s)))(using program.summonLayout)
 
     graph.ops.zipWithIndex.foreach:
       case (Op.Embedding(table, scale, out), _) =>
         val spec = EmbeddingKernel.Spec(rows, graph.width(out), graph.vocabSize, scale)
-        val (t, w, o) = (slot(Slot.Tokens, Slot.Kind.Int, rows, Slot.Lifetime.Pipeline), quads(table, spec.vocab * spec.dim), value(out))
+        val (t, w, o) = (slot(Slot.Tokens, Slot.Kind.Int, rows, Slot.Lifetime.Pipeline), quads(table, spec.vocab * spec.dim), half(out, "embedding"))
         run(kernel(spec)(EmbeddingKernel.build), spec)(s => EmbeddingKernel.Bindings(at(t)(s), at(w)(s), at(o)(s)))
 
       case (Op.RmsNorm(in, weight, eps, groupSize, out), _) =>
         require(graph.width(in) % groupSize == 0, s"rmsnorm group $groupSize does not divide width ${graph.width(in)}")
         val spec = RmsNormKernel.Spec(rows * graph.width(in) / groupSize, groupSize, eps)
-        val (i, w, o) = (value(in), scalars(weight, groupSize), value(out))
-        run(kernel(spec)(RmsNormKernel.build), spec)(s => RmsNormKernel.Bindings(at(i)(s), at(w)(s), at(o)(s)))
+        rmsNorm(spec, value(in), scalars(weight, groupSize), value(out))(using Element.of(graph.precision(in)), Element.of(graph.precision(out)))
 
       case (Op.Linear(in, weight, bias, out), _) =>
         val (inWidth, outWidth) = (graph.width(in), graph.width(out))
-        val (w, i, o) = (quads(weight, outWidth * inWidth), value(in), value(out))
+        val (w, i, o) = (quads(weight, outWidth * inWidth), half(in, "linear"), half(out, "linear"))
         bias match
           case None =>
             val spec = LinearKernel.Spec(rows, inWidth, outWidth, LinearKernel.Output.Half)
@@ -117,16 +127,16 @@ final class GraphCompiler(graph: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKe
           case ModelGraph.RopePairing.Adjacent => RopeKernel.Pairing.Adjacent
           case ModelGraph.RopePairing.Halves   => RopeKernel.Pairing.Halves
         val spec = RopeKernel.Spec(rows, heads, graph.width(in) / heads, theta, kernelPairing)
-        val (i, o) = (value(in), value(out))
+        val (i, o) = (half(in, "rope"), half(out, "rope"))
         run(kernel(spec)(RopeKernel.build), spec)(s => RopeKernel.Bindings(at(i)(s), at(o)(s), at(position)(s)))
 
-      case (Op.Attention(q, k, v, heads, kvHeads, out), index) =>
-        val shape = AttentionShape(rows, heads, kvHeads, graph.width(q) / heads, maxSeq)
+      case (Op.Attention(q, k, v, heads, kvHeads, window, out), index) =>
+        val shape = AttentionShape(rows, heads, kvHeads, graph.width(q) / heads, maxSeq, window)
         require(graph.width(k) == shape.kvWidth && graph.width(v) == shape.kvWidth, s"attention $index: key/value width must be ${shape.kvWidth}")
         val keyCache = slot(s"state:$index:keys", Slot.Kind.Half, shape.cacheLength, Slot.Lifetime.Session)
         val valueCache = slot(s"state:$index:values", Slot.Kind.Half, shape.cacheLength, Slot.Lifetime.Session)
         val weights = slot(s"attention:$index:weights", Slot.Kind.Single, rows * heads * maxSeq, Slot.Lifetime.Pipeline)
-        val (qi, ki, vi, o) = (value(q), value(k), value(v), value(out))
+        val (qi, ki, vi, o) = (half(q, "attention"), half(k, "attention"), half(v, "attention"), half(out, "attention"))
         run(kernel(shape, "append")(KvAppendKernel.build), shape): s =>
           KvAppendKernel.Bindings(at(ki)(s), at(vi)(s), at(keyCache)(s), at(valueCache)(s), at(position)(s))
         run(kernel(shape, "weights")(AttentionWeightsKernel.build), shape): s =>
@@ -134,19 +144,17 @@ final class GraphCompiler(graph: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKe
         run(kernel(shape, "mix")(AttentionMixKernel.build), shape): s =>
           AttentionMixKernel.Bindings(at(weights)(s), at(valueCache)(s), at(o)(s), at(position)(s))
 
-      case (Op.Add(a, b, out), _) =>
-        binary(BinaryKernel.Function.Add, a, b, out)
-
-      case (Op.Gated(gate, up, activation, out), _) =>
-        val function = activation match
-          case ModelGraph.Activation.Silu => BinaryKernel.Function.SiluGate
-          case ModelGraph.Activation.Gelu => BinaryKernel.Function.GeluGate
-        binary(function, gate, up, out)
+      case (Op.Elementwise(in, formula, out), _) =>
+        require(in.forall(graph.width(_) == graph.width(out)), s"element-wise inputs of value $out differ in width")
+        val spec = ElementwiseKernel.Spec(rows * graph.width(out), in.map(graph.precision), graph.precision(out), formula)
+        val indices = in.map(value) :+ value(out)
+        val program = kernel(spec)(ElementwiseKernel.build)
+        run(program, spec)(s => ElementwiseKernel.Bindings(indices.map(s.bindings)))(using program.summonLayout)
 
       case (Op.Logits(in, weight), _) =>
         val width = graph.width(in)
         val last = slot("logits:input", Slot.Kind.Half, width, Slot.Lifetime.Pipeline)
-        val i = value(in)
+        val i = half(in, "logits")
         val lastSpec = LastRowKernel.Spec(rows, width)
         run(kernel(lastSpec)(LastRowKernel.build), lastSpec)(s => LastRowKernel.Bindings(at(i)(s), at(last)(s)))
         val spec = LinearKernel.Spec(1, width, graph.vocabSize, LinearKernel.Output.Single)
@@ -172,7 +180,7 @@ final class GraphCompiler(graph: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKe
                 )
                 length
               arg match
-                case Arg.Value(id)      => checked(Storage.Half, rows * graph.width(id)); value(id)
+                case Arg.Value(id)      => checked(Storage.Half, rows * graph.width(id)); half(id, s"kernel '$name'")
                 case Arg.Context        => checked(Storage.Context, 1); slot(Slot.Context, Slot.Kind.Context, 1, Slot.Lifetime.Session)
                 case Arg.Weight(tensor) =>
                   require(!binding.size.perRow && !binding.size.perPosition, s"op $index: weight '$tensor' bound to a binding of variable size")
@@ -278,10 +286,11 @@ final class GraphSession(graph: ModelGraph, weights: WeightSource, val maxSeq: I
 
   /** Reads back an intermediate value of the most recent [[forward]] call with `rows` rows, as `[rows, width]`. For debugging. */
   def value(rows: Int, id: Int): Array[Float] =
-    val bytes = ByteBuffer.allocateDirect(rows * graph.width(id) * 2).order(ByteOrder.nativeOrder())
+    val single = graph.precision(id) == Precision.Single
+    val bytes = ByteBuffer.allocateDirect(rows * graph.width(id) * (if single then 4 else 2)).order(ByteOrder.nativeOrder())
     instance(rows)._3(s"value:$id").read(bytes)
     bytes.rewind()
-    Array.fill(rows * graph.width(id))(java.lang.Float.float16ToFloat(bytes.getShort()))
+    Array.fill(rows * graph.width(id))(if single then bytes.getFloat() else java.lang.Float.float16ToFloat(bytes.getShort()))
 
   /** Greedy continuation of `prompt`. */
   def generate(prompt: Array[Int], count: Int, onToken: Int => Unit = _ => ()): Array[Int] =

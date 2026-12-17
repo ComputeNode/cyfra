@@ -5,21 +5,19 @@ import io.computenode.cyfra.core.GProgram.StaticDispatch
 import io.computenode.cyfra.core.memory.Focus.*
 import io.computenode.cyfra.dsl.{*, given}
 import io.computenode.cyfra.llama.gguf.GGUFReader
-import io.computenode.cyfra.llama.graph.{F16Buf, F32Buf, KernelContext, ModelGraph, ModelPackage, Reduce, ShippedKernel}
-import io.computenode.cyfra.llama.graph.ModelGraph.{Activation, Arg, Size, Storage}
+import io.computenode.cyfra.llama.graph.{F16Buf, F32Buf, Formula, KernelContext, ModelGraph, ModelPackage, Reduce, ShippedKernel}
+import io.computenode.cyfra.llama.graph.ModelGraph.{Arg, Precision, Size, Storage}
 import io.computenode.cyfra.llama.graph.ModelGraph.RopePairing.Halves
 
 import java.nio.file.Path
 
-/** Gemma 3, written the way a model author would publish it: a graph plus the kernels the engine lacks.
+/** Gemma 3. Two things set it apart from the Llama family:
+  *   - Five of every six layers attend only to the last `window` positions (and use a different RoPE base).
+  *   - The residual stream grows beyond the largest half float (about 65504) after a few layers, so it has to be kept in single precision.
   *
-  * Two things are outside what the engine offers, and the model brings both as shipped kernels:
-  *   - Five of every six layers attend only to the last `window` positions (and use a different RoPE base). The engine's attention has no notion of a
-  *     window.
-  *   - The residual stream grows beyond the largest half float (about 65504) after a few layers, while engine values are half floats. The residual
-  *     stream therefore lives in a single-precision buffer owned by the model, with its own kernels for accumulation and normalisation.
-  *
-  * Nothing in the engine refers to this file; it only reads the exported package.
+  * It is defined twice, to compare the two ways a model can ask for something unusual:
+  *   - [[graph]] is data only. The window is a parameter of the attention generator and the precision a property of the residual values.
+  *   - [[build]] brings both as compiled kernels, as if the engine offered neither.
   */
 object Gemma3:
   private val GlobalEvery = 6
@@ -28,6 +26,26 @@ object Gemma3:
   def isLocal(layer: Int): Boolean = layer % GlobalEvery < GlobalEvery - 1
 
   def window(gguf: GGUFReader.GGUFFile): Int = gguf.getInt("gemma3.attention.sliding_window").getOrElse(1024)
+
+  def graph(h: Hyper): ModelGraph =
+    val g = ModelGraph.Builder("gemma3", h.vocab)
+    var x = g.embedding("token_embd.weight", h.dim, scale = math.sqrt(h.dim).toFloat)
+    for layer <- 0 until h.layers do
+      val p = s"blk.$layer"
+      val (theta, window) = if isLocal(layer) then (LocalTheta, h.window) else (h.theta, 0)
+      val n = g.rmsNorm(x, s"$p.attn_norm.weight", h.eps)
+      val qRaw = g.linear(n, s"$p.attn_q.weight", h.heads * h.headSize)
+      val kRaw = g.linear(n, s"$p.attn_k.weight", h.kvHeads * h.headSize)
+      val q = g.rope(g.rmsNorm(qRaw, s"$p.attn_q_norm.weight", h.eps, groupSize = h.headSize), h.heads, theta, Halves)
+      val k = g.rope(g.rmsNorm(kRaw, s"$p.attn_k_norm.weight", h.eps, groupSize = h.headSize), h.kvHeads, theta, Halves)
+      val v = g.linear(n, s"$p.attn_v.weight", h.kvHeads * h.headSize)
+      val attended = g.linear(g.attention(q, k, v, h.heads, h.kvHeads, window), s"$p.attn_output.weight", h.dim)
+      x = g.add(x, g.rmsNorm(attended, s"$p.post_attention_norm.weight", h.eps), Precision.Single)
+      val m = g.rmsNorm(x, s"$p.ffn_norm.weight", h.eps)
+      val hidden = g.gated(g.linear(m, s"$p.ffn_gate.weight", h.ffn), g.linear(m, s"$p.ffn_up.weight", h.ffn), Formula.gelu)
+      x = g.add(x, g.rmsNorm(g.linear(hidden, s"$p.ffn_down.weight", h.dim), s"$p.post_ffw_norm.weight", h.eps), Precision.Single)
+    g.logits(g.rmsNorm(x, "output_norm.weight", h.eps), h.outputWeight)
+    g.result
 
   /** @param windowed
     *   when false, every layer uses the engine's built-in attention over all positions. That is what the model would compute on an engine without
@@ -58,7 +76,7 @@ object Gemma3:
       val attended = g.rmsNorm(g.linear(mixed, s"$p.attn_output.weight", h.dim), s"$p.post_attention_norm.weight", h.eps)
       g.custom(Residual.Add, x, Arg.Value(attended))
       val m = normalised(s"$p.ffn_norm.weight")
-      val hidden = g.gated(g.linear(m, s"$p.ffn_gate.weight", h.ffn), g.linear(m, s"$p.ffn_up.weight", h.ffn), Activation.Gelu)
+      val hidden = g.gated(g.linear(m, s"$p.ffn_gate.weight", h.ffn), g.linear(m, s"$p.ffn_up.weight", h.ffn), Formula.gelu)
       g.custom(Residual.Add, x, Arg.Value(g.rmsNorm(g.linear(hidden, s"$p.ffn_down.weight", h.dim), s"$p.post_ffw_norm.weight", h.eps)))
     g.logits(normalised("output_norm.weight"), h.outputWeight)
     ModelPackage(g.result, kernels)

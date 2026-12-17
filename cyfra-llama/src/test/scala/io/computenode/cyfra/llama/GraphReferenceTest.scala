@@ -4,6 +4,7 @@ import io.computenode.cyfra.llama.gguf.GGUFReader
 import io.computenode.cyfra.llama.graph.{GgufWeights, GraphSession, ModelGraph, ModelPackage}
 import io.computenode.cyfra.llama.graph.models.Models
 import io.computenode.cyfra.runtime.VkCyfraRuntime
+import io.computenode.cyfra.spirvtools.{SpirvTool, SpirvToolsRunner, SpirvValidator}
 import munit.FunSuite
 
 import java.nio.{ByteBuffer, ByteOrder}
@@ -18,6 +19,7 @@ import scala.concurrent.duration.*
   *     logits after the prompt
   *   - LLAMA_PACKAGE: optional directory with a model package (graph and shipped kernels)
   *   - LLAMA_GRAPH: optional graph text file; when neither is given the graph is built from the GGUF metadata
+  *   - LLAMA_SPIRV_DUMP: optional directory; every generated shader is checked with spirv-val (a failure aborts the run) and written there
   *   - LLAMA_MAX_SEQ_LEN: optional (default 64)
   */
 class GraphReferenceTest extends FunSuite:
@@ -53,6 +55,14 @@ class GraphReferenceTest extends FunSuite:
         case _                    => ModelPackage(Models.graphFor(gguf), Vector.empty)
       val graph = pkg.graph
       println(s"graph '${graph.name}': ${graph.ops.length} ops, ${graph.widths.length} values, ${pkg.kernels.length} shipped kernels")
+
+      given SpirvToolsRunner = sys.env.get("LLAMA_SPIRV_DUMP") match
+        case Some(directory) =>
+          SpirvToolsRunner(
+            validator = SpirvValidator.Enable(throwOnFail = true),
+            originalSpirvOutput = SpirvTool.ToFile(Paths.get(directory, "kernel.spv")),
+          )
+        case None => SpirvToolsRunner()
 
       VkCyfraRuntime.using:
         summon[VkCyfraRuntime].withAllocation: allocation =>

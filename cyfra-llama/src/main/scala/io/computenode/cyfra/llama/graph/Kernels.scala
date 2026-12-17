@@ -1,8 +1,10 @@
 package io.computenode.cyfra.llama.graph
 
 import io.computenode.cyfra.core.{GProgram, Layout}
-import io.computenode.cyfra.core.GProgram.StaticDispatch
+import io.computenode.cyfra.core.GProgram.{InitProgramLayout, StaticDispatch}
+import io.computenode.cyfra.core.memory.{BufferRef, GBinding}
 import io.computenode.cyfra.core.memory.Focus.*
+import io.computenode.cyfra.llama.graph.ModelGraph.Precision
 import io.computenode.cyfra.dsl.{*, given}
 import io.computenode.cyfra.llama.programs.AttentionParams
 
@@ -49,6 +51,30 @@ type I32Buf = GBuffer[RuntimeArray[Int32]]
 
 private def ceilDiv(a: Int, b: Int): Int = (a + b - 1) / b
 
+/** A float type that tensor data can be stored as. Kernels compute in single precision and are generic in how their operands are stored. */
+sealed trait Element[T]:
+  def precision: Precision
+  def value: Value[T]
+  def load(stored: T): Float32
+  def store(computed: Float32): T
+
+object Element:
+  given half: Element[Float16] with
+    val precision: Precision = Precision.Half
+    val value: Value[Float16] = summon
+    def load(stored: Float16): Float32 = stored.asFloat32
+    def store(computed: Float32): Float16 = computed.asFloat16
+
+  given single: Element[Float32] with
+    val precision: Precision = Precision.Single
+    val value: Value[Float32] = summon
+    def load(stored: Float32): Float32 = stored
+    def store(computed: Float32): Float32 = computed
+
+  def of(precision: Precision): Element[?] = precision match
+    case Precision.Half   => half
+    case Precision.Single => single
+
 /** Token lookup. The table is read through its Vec4 view so that it can share a buffer with a tied output projection. */
 object EmbeddingKernel:
   case class Spec(rows: Int, dim: Int, vocab: Int, scale: Float):
@@ -75,16 +101,23 @@ object EmbeddingKernel:
           GIO.write(layout.output.focus(_.at(out + offset)), scaled)
         put(0, value.x); put(1, value.y); put(2, value.z); put(3, value.w)
 
-/** RMS normalisation over consecutive groups of `groupSize` elements, multiplied by a per-element weight of length `groupSize`. */
+/** RMS normalisation over consecutive groups of `groupSize` elements, multiplied by a per-element weight of length `groupSize`.
+  *
+  * Generic in how input and output are stored: `build[Float32, Float16]` reads single precision and writes half floats. The bindings carry the
+  * element types, so connecting a buffer of the wrong type does not compile.
+  */
 object RmsNormKernel:
   case class Spec(groups: Int, groupSize: Int, eps: Float)
-  case class Bindings(input: F16Buf, weight: F16Buf, output: F16Buf) derives Layout
+  case class Bindings[A, B](input: GBuffer[RuntimeArray[A]], weight: F16Buf, output: GBuffer[RuntimeArray[B]])
   private val Block = 128
 
-  def build(spec: Spec): GProgram[Spec, Bindings] =
+  def build[A, B](spec: Spec)(using a: Element[A], b: Element[B]): GProgram[Spec, Bindings[A, B]] =
+    given Value[A] = a.value
+    given Value[B] = b.value
+    given Layout[Bindings[A, B]] = Layout.derived
     val size = spec.groupSize
     val iterations = ceilDiv(size, Block)
-    GioProgram[Spec, Bindings](
+    GioProgram[Spec, Bindings[A, B]](
       layout = s => Bindings(GBuffer(s.groups * s.groupSize), GBuffer(s.groupSize), GBuffer(s.groups * s.groupSize)),
       dispatch = (_, s) => StaticDispatch((s.groups, 1, 1)),
       workgroupSize = (Block, 1, 1),
@@ -95,7 +128,7 @@ object RmsNormKernel:
         val col: Int32 = tid + iter * Block
         GIO.branch(
           col < size, {
-            val x = GIO.read(layout.input.focus(_.at(base + col))).asFloat32
+            val x = a.load(GIO.read(layout.input.focus(_.at(base + col))))
             acc + x * x
           },
           acc,
@@ -105,9 +138,9 @@ object RmsNormKernel:
       GIO.repeat(iterations): iter =>
         val col: Int32 = tid + iter * Block
         GIO.when(col < size):
-          val x = GIO.read(layout.input.focus(_.at(base + col))).asFloat32
+          val x = a.load(GIO.read(layout.input.focus(_.at(base + col))))
           val w = GIO.read(layout.weight.focus(_.at(col))).asFloat32
-          GIO.write(layout.output.focus(_.at(base + col)), (x * scale * w).asFloat16)
+          GIO.write(layout.output.focus(_.at(base + col)), b.store(x * scale * w))
 
 /** Dense layer `y = W x (+ b)` applied to every row. W is stored row-major as Vec4-packed half floats.
   *
@@ -250,12 +283,18 @@ object RopeKernel:
   * Key cache layout: `[position][kvHead][dim]`. Value cache layout: `[kvHead][dim][position]`, so that invocations walking over positions read
   * consecutive memory.
   */
-case class AttentionShape(rows: Int, heads: Int, kvHeads: Int, headSize: Int, maxSeq: Int):
+case class AttentionShape(rows: Int, heads: Int, kvHeads: Int, headSize: Int, maxSeq: Int, window: Int = 0):
   require(heads % kvHeads == 0, s"heads $heads must be a multiple of kvHeads $kvHeads")
   require(headSize % 4 == 0, s"head size $headSize must be divisible by 4")
   def group: Int = heads / kvHeads
   def kvWidth: Int = kvHeads * headSize
   def cacheLength: Int = maxSeq * kvWidth
+
+  /** Whether the query at `query` attends to the key at `key`: causal, and within the last `window` positions if there is a window. The window is
+    * decided when the kernel is generated, so a model without one pays nothing for it.
+    */
+  def visible(key: Int32, query: Int32): Bool =
+    if window > 0 then key <= query && key > query - window else key <= query
 
 /** Appends the keys and values of the current rows to the caches. */
 object KvAppendKernel:
@@ -276,7 +315,7 @@ object KvAppendKernel:
         GIO.write(layout.keyCache.focus(_.at(position * shape.kvWidth + inRow)), GIO.read(layout.keys.focus(_.at(idx))))
         GIO.write(layout.valueCache.focus(_.at(inRow * shape.maxSeq + position)), GIO.read(layout.values.focus(_.at(idx))))
 
-/** Causal attention weights: scaled dot products against the key cache followed by softmax, written as `[rows, heads, maxSeq]`.
+/** Attention weights: scaled dot products against the visible part of the key cache followed by softmax, written as `[rows, heads, maxSeq]`.
   *
   * Only positions below the current sequence length are visited; masked positions inside that range are written as zero.
   */
@@ -306,7 +345,7 @@ object AttentionWeightsKernel:
       val localMax = GIO.foldRepeat[Float32](iterations, Lowest): (iter, best) =>
         val key: Int32 = tid + iter * Block
         GIO.branch(
-          key <= queryPosition && key < seqLen, {
+          shape.visible(key, queryPosition) && key < seqLen, {
             val keyOffset = GIO.eval(keyBase + key * shape.kvWidth)
             val dot = GIO.foldRepeat[Float32](shape.headSize, 0.0f, unroll = true): (d, acc) =>
               acc + GIO.read(layout.queries.focus(_.at(queryBase + d))).asFloat32 * GIO.read(layout.keyCache.focus(_.at(keyOffset + d))).asFloat32
@@ -320,13 +359,18 @@ object AttentionWeightsKernel:
 
       val localSum = GIO.foldRepeat[Float32](iterations, 0.0f): (iter, acc) =>
         val key: Int32 = tid + iter * Block
-        GIO.branch(key <= queryPosition && key < seqLen, acc + exp(GIO.read(layout.weights.focus(_.at(weightsBase + key))) - highest), acc)
+        GIO.branch(
+          shape.visible(key, queryPosition) && key < seqLen,
+          acc + exp(GIO.read(layout.weights.focus(_.at(weightsBase + key))) - highest),
+          acc,
+        )
       val norm = GIO.eval(1.0f / Reduce.sum(localSum).total)
 
       GIO.repeat(iterations): iter =>
         val key: Int32 = tid + iter * Block
         GIO.when(key < seqLen):
-          val weight = GIO.branch(key <= queryPosition, exp(GIO.read(layout.weights.focus(_.at(weightsBase + key))) - highest) * norm, Float32(0.0f))
+          val weight =
+            GIO.branch(shape.visible(key, queryPosition), exp(GIO.read(layout.weights.focus(_.at(weightsBase + key))) - highest) * norm, Float32(0.0f))
           GIO.write(layout.weights.focus(_.at(weightsBase + key)), weight)
 
 /** Weighted sum of cached values: `out[row, head, d] = sum over positions of weights[row, head, p] * value[head / group, d, p]`. */
@@ -369,40 +413,47 @@ object AttentionMixKernel:
         GIO.write(layout.output.focus(_.at(out + 2)), total.z.asFloat16)
         GIO.write(layout.output.focus(_.at(out + 3)), total.w.asFloat16)
 
-/** Element-wise kernels over two inputs. */
-object BinaryKernel:
-  enum Function:
-    /** a + b */
-    case Add
+/** `output[i] = formula(inputs(0)[i], inputs(1)[i], ...)` for any number of inputs, each stored as half or single precision.
+  *
+  * One generator covers every element-wise step of a model: residual additions, gated activations, scaling, and whatever a formula can express. Two
+  * specs with equal formulas are equal, so they share one compiled shader.
+  */
+object ElementwiseKernel:
+  case class Spec(elements: Int, inputs: Vector[Precision], output: Precision, formula: Formula):
+    require(formula.arity <= inputs.length, s"formula $formula refers to ${formula.arity} inputs, ${inputs.length} given")
 
-    /** silu(a) * b */
-    case SiluGate
+  /** Inputs in order, then the output. The number of bindings depends on the spec, so they are not a case class. */
+  final case class Bindings(bindings: IndexedSeq[GBinding[?]])
 
-    /** gelu(a) * b, tanh approximation */
-    case GeluGate
+  private def read(precision: Precision, binding: GBinding[?], index: Int32)(using GIO): Float32 = precision match
+    case Precision.Half   => GIO.read(binding.asInstanceOf[F16Buf].focus(_.at(index))).asFloat32
+    case Precision.Single => GIO.read(binding.asInstanceOf[F32Buf].focus(_.at(index)))
 
-  case class Spec(elements: Int, function: Function)
-  case class Bindings(a: F16Buf, b: F16Buf, output: F16Buf) derives Layout
+  private def write(precision: Precision, binding: GBinding[?], index: Int32, value: Float32)(using GIO): Unit = precision match
+    case Precision.Half   => GIO.write(binding.asInstanceOf[F16Buf].focus(_.at(index)), value.asFloat16)
+    case Precision.Single => GIO.write(binding.asInstanceOf[F32Buf].focus(_.at(index)), value)
 
   def build(spec: Spec): GProgram[Spec, Bindings] =
+    val precisions = spec.inputs :+ spec.output
+    given Layout[Bindings] with
+      def fromBindings(bindings: Seq[GBinding[?]]): Bindings = Bindings(bindings.toIndexedSeq)
+      def toBindings(layout: Bindings): Seq[GBinding[?]] = layout.bindings
+      val layoutRef: Bindings = Bindings(precisions.zipWithIndex.map:
+        case (Precision.Half, index)   => BufferRef[RuntimeArray[Float16]](index)
+        case (Precision.Single, index) => BufferRef[RuntimeArray[Float32]](index))
+    def declare(elements: Int)(using InitProgramLayout): Bindings =
+      Bindings(precisions.map:
+        case Precision.Half   => GBuffer[RuntimeArray[Float16]](elements)
+        case Precision.Single => GBuffer[RuntimeArray[Float32]](elements))
     GioProgram[Spec, Bindings](
-      layout = s => Bindings(GBuffer(s.elements), GBuffer(s.elements), GBuffer(s.elements)),
+      layout = s => declare(s.elements),
       dispatch = (_, s) => StaticDispatch((ceilDiv(s.elements, 128), 1, 1)),
       workgroupSize = (128, 1, 1),
     ): layout =>
       val idx = GIO.invocationId
       GIO.when(idx < spec.elements):
-        val a = GIO.read(layout.a.focus(_.at(idx))).asFloat32
-        val b = GIO.read(layout.b.focus(_.at(idx))).asFloat32
-        val result: Float32 = spec.function match
-          case Function.Add      => a + b
-          case Function.SiluGate => a / (1.0f + exp(-a)) * b
-          case Function.GeluGate =>
-            val inner = 0.7978845608f * (a + 0.044715f * a * a * a)
-            val e = exp(inner * 2.0f)
-            // tanh(x) = 1 - 2 / (exp(2x) + 1), which stays finite when exp overflows
-            0.5f * a * (2.0f - 2.0f / (e + 1.0f)) * b
-        GIO.write(layout.output.focus(_.at(idx)), result.asFloat16)
+        val inputs = spec.inputs.indices.map(i => read(spec.inputs(i), layout.bindings(i), idx))
+        write(spec.output, layout.bindings.last, idx, spec.formula.emit(inputs))
 
 /** Copies the last of `rows` rows. */
 object LastRowKernel:

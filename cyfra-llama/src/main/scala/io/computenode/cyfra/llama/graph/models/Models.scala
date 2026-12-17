@@ -10,7 +10,7 @@ import java.nio.file.{Files, Path}
   * These stand in for graphs that a model author would publish with the weights. The engine itself only consumes [[ModelGraph]].
   */
 object Models:
-  val bundled: Map[String, Hyper => ModelGraph] = Map("llama" -> Llama.graph, "qwen2" -> Qwen2.graph, "qwen3" -> Qwen3.graph)
+  val bundled: Map[String, Hyper => ModelGraph] = Map("llama" -> Llama.graph, "qwen2" -> Qwen2.graph, "qwen3" -> Qwen3.graph, "gemma3" -> Gemma3.graph)
 
   def graphFor(gguf: GGUFFile): ModelGraph =
     val arch = gguf.getString("general.architecture").getOrElse("unknown")

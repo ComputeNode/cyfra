@@ -14,6 +14,7 @@ final case class Hyper(
   eps: Float,
   theta: Float,
   tiedOutput: Boolean,
+  window: Int = 0,
 ):
   def outputWeight: String = if tiedOutput then "token_embd.weight" else "output.weight"
 
@@ -35,4 +36,5 @@ object Hyper:
       eps = gguf.getFloat(s"$arch.attention.layer_norm_rms_epsilon").getOrElse(1e-5f),
       theta = gguf.getFloat(s"$arch.rope.freq_base").getOrElse(10000.0f),
       tiedOutput = gguf.getTensor("output.weight").isEmpty,
+      window = gguf.getInt(s"$arch.attention.sliding_window").getOrElse(0),
     )
