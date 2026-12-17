@@ -49,54 +49,64 @@ class GraphKernelsTest extends FunSuite:
     assertEquals(actual.length, reference.length)
     actual.indices.map(i => math.abs(actual(i) - reference(i))).max / reference.map(math.abs).max
 
-  private def linearError(rows: Int, in: Int, out: Int, output: LinearKernel.Output): Double =
+  private enum Output:
+    case Half, HalfWithBias, Single
+
+  private def linearError(rows: Int, in: Int, out: Int, output: Output): Double =
+    type Quads = Vec4[Float16]
     val w = random(out * in, 1)
     val x = random(rows * in, 2)
-    val b = if output == LinearKernel.Output.HalfWithBias then random(out, 3) else Array.fill(out)(0.0f)
+    val b = if output == Output.HalfWithBias then random(out, 3) else Array.fill(out)(0.0f)
     val reference = Array.tabulate(rows * out): idx =>
       val (row, o) = (idx / out, idx % out)
       (0 until in).map(i => w(o * in + i).toDouble * x(row * in + i)).sum + b(o)
-    val spec = LinearKernel.Spec(rows, in, out, output)
+    val spec = LinearKernel.Spec(rows, in, out, WeightFormat.F16)
     withAllocation:
-      val allocation = summon[Allocation]
+      val allocation: Allocation = summon[Allocation]
       import allocation.*
-      val weight = GBuffer[RuntimeArray[Vec4[Float16]]](halfBuffer(w))
+      val weight = GBuffer[RuntimeArray[Quads]](halfBuffer(w))
       val input = GBuffer[RuntimeArray[Float16]](halfBuffer(x))
       output match
-        case LinearKernel.Output.Half =>
+        case Output.Half =>
           val result = GBuffer[RuntimeArray[Float16]](rows * out)
-          LinearKernel.build(spec).execute(spec, LinearKernel.Bindings(weight, input, result))
+          val program = LinearKernel.build[Quads, Float16](spec)
+          given Layout[LinearKernel.Bindings[Quads, Float16]] = program.summonLayout
+          program.execute(spec, LinearKernel.Bindings[Quads, Float16](weight, input, result))
           val buf = bytes(rows * out * 2)
           result.read(buf)
           relativeError(readHalf(buf), reference)
-        case LinearKernel.Output.HalfWithBias =>
+        case Output.HalfWithBias =>
           val result = GBuffer[RuntimeArray[Float16]](rows * out)
           val bias = GBuffer[RuntimeArray[Float16]](halfBuffer(b))
-          LinearKernel.buildWithBias(spec).execute(spec, LinearKernel.BiasBindings(weight, bias, input, result))
+          val program = LinearKernel.buildWithBias[Quads, Float16](spec)
+          given Layout[LinearKernel.BiasBindings[Quads, Float16]] = program.summonLayout
+          program.execute(spec, LinearKernel.BiasBindings[Quads, Float16](weight, bias, input, result))
           val buf = bytes(rows * out * 2)
           result.read(buf)
           relativeError(readHalf(buf), reference)
-        case LinearKernel.Output.Single =>
+        case Output.Single =>
           val result = GBuffer[RuntimeArray[Float32]](rows * out)
-          LinearKernel.buildSingle(spec).execute(spec, LinearKernel.SingleBindings(weight, input, result))
+          val program = LinearKernel.build[Quads, Float32](spec)
+          given Layout[LinearKernel.Bindings[Quads, Float32]] = program.summonLayout
+          program.execute(spec, LinearKernel.Bindings[Quads, Float32](weight, input, result))
           val buf = bytes(rows * out * 4)
           result.read(buf)
           relativeError(readSingle(buf), reference)
 
   test("linear: input width a multiple of the workgroup stride"):
-    assert(linearError(rows = 1, in = 2048, out = 64, LinearKernel.Output.Half) < 2e-3)
+    assert(linearError(rows = 1, in = 2048, out = 64, Output.Half) < 2e-3)
 
   test("linear: input width not a multiple of the workgroup stride"):
-    assert(linearError(rows = 1, in = 576, out = 64, LinearKernel.Output.Half) < 2e-3)
+    assert(linearError(rows = 1, in = 576, out = 64, Output.Half) < 2e-3)
 
   test("linear: several rows and an output width not divisible by 4"):
-    assert(linearError(rows = 3, in = 128, out = 6, LinearKernel.Output.Half) < 2e-3)
+    assert(linearError(rows = 3, in = 128, out = 6, Output.Half) < 2e-3)
 
   test("linear: bias"):
-    assert(linearError(rows = 2, in = 896, out = 128, LinearKernel.Output.HalfWithBias) < 2e-3)
+    assert(linearError(rows = 2, in = 896, out = 128, Output.HalfWithBias) < 2e-3)
 
   test("linear: single-precision output"):
-    assert(linearError(rows = 1, in = 576, out = 1000, LinearKernel.Output.Single) < 1e-4)
+    assert(linearError(rows = 1, in = 576, out = 1000, Output.Single) < 1e-4)
 
   test("rms norm over groups"):
     val (groups, size, eps) = (6, 64, 1e-6f)

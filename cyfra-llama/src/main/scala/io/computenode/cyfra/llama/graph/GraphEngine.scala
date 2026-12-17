@@ -23,7 +23,10 @@ final case class Slot(key: String, kind: Slot.Kind, length: Int, lifetime: Slot.
 
 object Slot:
   enum Kind:
-    case Half, HalfQuads, Single, Int, Position, Context
+    case Half, Single, Int, Position, Context
+
+    /** A weight matrix in the layout of its format. */
+    case Matrix(format: WeightFormat[?])
 
   enum Lifetime:
     /** Read-only tensor from the weight file. */
@@ -45,9 +48,15 @@ final case class Pipeline(rows: Int, slots: Vector[Slot], execution: GExecution[
 
 /** Lowers a [[ModelGraph]] to kernels. Kernels are cached by their parameters, so layers of equal shape share one compiled shader.
   *
-  * `shipped` are the kernels the model brings itself; custom ops refer to them by name.
+  * `shipped` are the kernels the model brings itself; custom ops refer to them by name. `formats` says how each weight matrix is stored; the kernels
+  * that read a matrix are generated for its format.
   */
-final class GraphCompiler(source: ModelGraph, maxSeq: Int, shipped: Seq[ShippedKernel] = Nil):
+final class GraphCompiler(
+  source: ModelGraph,
+  maxSeq: Int,
+  shipped: Seq[ShippedKernel] = Nil,
+  formats: String => WeightFormat[?] = _ => WeightFormat.F16,
+):
   import Slots.layout
 
   /** The graph that is lowered: the source with chains of element-wise steps merged. */
@@ -86,7 +95,8 @@ final class GraphCompiler(source: ModelGraph, maxSeq: Int, shipped: Seq[ShippedK
       require(graph.precision(id) == Precision.Half, s"$op: value $id is single precision, which this op does not accept")
       value(id)
     def scalars(tensor: String, length: Int): Int = slot(s"weight:$tensor", Slot.Kind.Half, length, Slot.Lifetime.Weight(tensor))
-    def quads(tensor: String, length: Int): Int = slot(s"weight4:$tensor", Slot.Kind.HalfQuads, length / 4, Slot.Lifetime.Weight(tensor))
+    def matrix(tensor: String, format: WeightFormat[?], weights: Long): Int =
+      slot(s"matrix:$tensor", Slot.Kind.Matrix(format), format.length(weights), Slot.Lifetime.Weight(tensor))
     val position = slot(Slot.Position, Slot.Kind.Position, 1, Slot.Lifetime.Session)
 
     def at[T](index: Int)(slots: Slots): T = slots.bindings(index).asInstanceOf[T]
@@ -99,11 +109,26 @@ final class GraphCompiler(source: ModelGraph, maxSeq: Int, shipped: Seq[ShippedK
       val program = kernel(spec, s"${a.precision}>${b.precision}")(RmsNormKernel.build[A, B])
       run(program, spec)(s => RmsNormKernel.Bindings[A, B](at(in)(s), at(weight)(s), at(out)(s)))(using program.summonLayout)
 
+    def embedding[W](spec: EmbeddingKernel.Spec[W], tokens: Int, table: Int, out: Int): Unit =
+      val program = kernel(spec)(EmbeddingKernel.build[W])
+      run(program, spec)(s => EmbeddingKernel.Bindings[W](at(tokens)(s), at(table)(s), at(out)(s)))(using program.summonLayout)
+
+    def linear[W, B](spec: LinearKernel.Spec[W], weight: Int, bias: Option[Int], in: Int, out: Int)(using b: Element[B]): Unit =
+      bias match
+        case None =>
+          val program = kernel(spec, s"${b.precision}")(LinearKernel.build[W, B])
+          run(program, spec)(s => LinearKernel.Bindings[W, B](at(weight)(s), at(in)(s), at(out)(s)))(using program.summonLayout)
+        case Some(biasSlot) =>
+          val program = kernel(spec, s"${b.precision}+bias")(LinearKernel.buildWithBias[W, B])
+          run(program, spec)(s => LinearKernel.BiasBindings[W, B](at(weight)(s), at(biasSlot)(s), at(in)(s), at(out)(s)))(using program.summonLayout)
+
     graph.ops.zipWithIndex.foreach:
       case (Op.Embedding(table, scale, out), _) =>
-        val spec = EmbeddingKernel.Spec(rows, graph.width(out), graph.vocabSize, scale)
-        val (t, w, o) = (slot(Slot.Tokens, Slot.Kind.Int, rows, Slot.Lifetime.Pipeline), quads(table, spec.vocab * spec.dim), half(out, "embedding"))
-        run(kernel(spec)(EmbeddingKernel.build), spec)(s => EmbeddingKernel.Bindings(at(t)(s), at(w)(s), at(o)(s)))
+        val tokens = slot(Slot.Tokens, Slot.Kind.Int, rows, Slot.Lifetime.Pipeline)
+        formats(table) match
+          case format: WeightFormat[w] =>
+            val spec = EmbeddingKernel.Spec[w](rows, graph.width(out), graph.vocabSize, scale, format)
+            embedding(spec, tokens, matrix(table, format, spec.vocab.toLong * spec.dim), half(out, "embedding"))
 
       case (Op.RmsNorm(in, weight, eps, groupSize, out), _) =>
         require(graph.width(in) % groupSize == 0, s"rmsnorm group $groupSize does not divide width ${graph.width(in)}")
@@ -112,15 +137,11 @@ final class GraphCompiler(source: ModelGraph, maxSeq: Int, shipped: Seq[ShippedK
 
       case (Op.Linear(in, weight, bias, out), _) =>
         val (inWidth, outWidth) = (graph.width(in), graph.width(out))
-        val (w, i, o) = (quads(weight, outWidth * inWidth), half(in, "linear"), half(out, "linear"))
-        bias match
-          case None =>
-            val spec = LinearKernel.Spec(rows, inWidth, outWidth, LinearKernel.Output.Half)
-            run(kernel(spec)(LinearKernel.build), spec)(s => LinearKernel.Bindings(at(w)(s), at(i)(s), at(o)(s)))
-          case Some(tensor) =>
-            val spec = LinearKernel.Spec(rows, inWidth, outWidth, LinearKernel.Output.HalfWithBias)
-            val b = scalars(tensor, outWidth)
-            run(kernel(spec)(LinearKernel.buildWithBias), spec)(s => LinearKernel.BiasBindings(at(w)(s), at(b)(s), at(i)(s), at(o)(s)))
+        formats(weight) match
+          case format: WeightFormat[w] =>
+            val spec = LinearKernel.Spec[w](rows, inWidth, outWidth, format)
+            val w = matrix(weight, format, outWidth.toLong * inWidth)
+            linear(spec, w, bias.map(scalars(_, outWidth)), half(in, "linear"), value(out))(using Element.of(graph.precision(out)))
 
       case (Op.Rope(in, heads, theta, pairing, out), _) =>
         val kernelPairing = pairing match
@@ -157,9 +178,11 @@ final class GraphCompiler(source: ModelGraph, maxSeq: Int, shipped: Seq[ShippedK
         val i = half(in, "logits")
         val lastSpec = LastRowKernel.Spec(rows, width)
         run(kernel(lastSpec)(LastRowKernel.build), lastSpec)(s => LastRowKernel.Bindings(at(i)(s), at(last)(s)))
-        val spec = LinearKernel.Spec(1, width, graph.vocabSize, LinearKernel.Output.Single)
-        val (w, o) = (quads(weight, graph.vocabSize * width), slot(Slot.Logits, Slot.Kind.Single, graph.vocabSize, Slot.Lifetime.Pipeline))
-        run(kernel(spec)(LinearKernel.buildSingle), spec)(s => LinearKernel.SingleBindings(at(w)(s), at(last)(s), at(o)(s)))
+        val o = slot(Slot.Logits, Slot.Kind.Single, graph.vocabSize, Slot.Lifetime.Pipeline)
+        formats(weight) match
+          case format: WeightFormat[w] =>
+            val spec = LinearKernel.Spec[w](1, width, graph.vocabSize, format)
+            linear(spec, matrix(weight, format, graph.vocabSize.toLong * width), None, last, o)(using Element.single)
 
       case (Op.Custom(name, args), index) =>
         val kernel = shippedByName.getOrElse(name, throw IllegalArgumentException(s"op $index: the model ships no kernel '$name'"))
@@ -199,17 +222,25 @@ final class GraphCompiler(source: ModelGraph, maxSeq: Int, shipped: Seq[ShippedK
 
     Pipeline(rows, slots.values.toVector, execution, dispatches)
 
-/** Weight tensors as half floats in native byte order. */
+/** Weight tensors of a model. */
 trait WeightSource:
   def elements(tensor: String): Option[Long]
+
+  /** A tensor as half floats in native byte order, whatever it is stored as. */
   def halfFloats(tensor: String): ByteBuffer
+
+  /** How a matrix is stored. */
+  def format(tensor: String): WeightFormat[?] = WeightFormat.F16
+
+  /** A matrix in the layout of its [[format]]. */
+  def matrix(tensor: String): ByteBuffer = halfFloats(tensor)
 
 /** Runs a graph incrementally: every call to [[forward]] appends positions and returns the logits of the last one. */
 final class GraphSession(graph: ModelGraph, weights: WeightSource, val maxSeq: Int, shipped: Seq[ShippedKernel] = Nil)(using allocation: Allocation):
   import allocation.*
   import Slots.layout
 
-  val compiler = GraphCompiler(graph, maxSeq, shipped)
+  val compiler = GraphCompiler(graph, maxSeq, shipped, weights.format)
   private val shared = mutable.Map[String, GBinding[?]]()
   private val instances = mutable.Map[Int, (Pipeline, Slots, Map[String, GBinding[?]])]()
   private val positionBytes = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder())
@@ -224,20 +255,24 @@ final class GraphSession(graph: ModelGraph, weights: WeightSource, val maxSeq: I
   private def allocate(slot: Slot): GBinding[?] =
     slot.lifetime match
       case Slot.Lifetime.Weight(tensor) =>
-        val expected = slot.kind match
-          case Slot.Kind.HalfQuads => slot.length.toLong * 4
-          case _                   => slot.length.toLong
         val actual = weights.elements(tensor).getOrElse(throw IllegalArgumentException(s"weight file has no tensor '$tensor'"))
-        require(actual == expected, s"tensor '$tensor' has $actual elements, the graph expects $expected")
-        val data = weights.halfFloats(tensor)
+        def checked(expected: Long): Unit =
+          require(actual == expected, s"tensor '$tensor' has $actual elements, the graph expects $expected")
         slot.kind match
-          case Slot.Kind.HalfQuads => GBuffer[RuntimeArray[Vec4[Float16]]](data)
-          case Slot.Kind.Half      => GBuffer[RuntimeArray[Float16]](data)
-          case other               => throw IllegalArgumentException(s"weights cannot be bound as $other")
+          case Slot.Kind.Matrix(format) =>
+            require(format.length(actual) == slot.length, s"tensor '$tensor' has $actual elements, the graph expects ${slot.length} of ${format.name}")
+            val data = weights.matrix(tensor)
+            format match
+              case WeightFormat.F16       => GBuffer[RuntimeArray[Vec4[Float16]]](data)
+              case _: WeightFormat.Packed => GBuffer[RuntimeArray[Int32]](data)
+          case Slot.Kind.Half =>
+            checked(slot.length.toLong)
+            GBuffer[RuntimeArray[Float16]](weights.halfFloats(tensor))
+          case other => throw IllegalArgumentException(s"weights cannot be bound as $other")
       case _ =>
         slot.kind match
           case Slot.Kind.Half      => GBuffer[RuntimeArray[Float16]](slot.length)
-          case Slot.Kind.HalfQuads => GBuffer[RuntimeArray[Vec4[Float16]]](slot.length)
+          case Slot.Kind.Matrix(_) => throw IllegalArgumentException(s"slot ${slot.key}: a matrix is always a weight")
           case Slot.Kind.Single    => GBuffer[RuntimeArray[Float32]](slot.length)
           case Slot.Kind.Int       => GBuffer[RuntimeArray[Int32]](slot.length)
           case Slot.Kind.Position  => GUniform[AttentionParams](ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder()))

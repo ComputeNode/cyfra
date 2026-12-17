@@ -75,31 +75,45 @@ object Element:
     case Precision.Half   => half
     case Precision.Single => single
 
-/** Token lookup. The table is read through its Vec4 view so that it can share a buffer with a tied output projection. */
+/** Token lookup: row `token` of the table, times `scale`.
+  *
+  * Generic in how the table is stored. An invocation decodes one chunk of the row; a table of half floats is read through its Vec4 view, so a tied
+  * output projection can bind the same buffer.
+  */
 object EmbeddingKernel:
-  case class Spec(rows: Int, dim: Int, vocab: Int, scale: Float):
-    require(dim % 4 == 0, s"embedding width $dim must be divisible by 4")
-  case class Bindings(tokens: I32Buf, table: F16x4Buf, output: F16Buf) derives Layout
+  case class Spec[W](rows: Int, dim: Int, vocab: Int, scale: Float, format: WeightFormat[W]):
+    require(dim % format.rowMultiple == 0, s"embedding width $dim must be a multiple of ${format.rowMultiple} for ${format.name} weights")
+    def tableLength: Int = format.length(vocab.toLong * dim)
+  case class Bindings[W](tokens: I32Buf, table: GBuffer[RuntimeArray[W]], output: F16Buf)
 
-  def build(spec: Spec): GProgram[Spec, Bindings] =
-    val quadsPerRow = spec.dim / 4
-    val total = spec.rows * quadsPerRow
-    GioProgram[Spec, Bindings](
-      layout = s => Bindings(GBuffer(s.rows), GBuffer(s.vocab * s.dim / 4), GBuffer(s.rows * s.dim)),
+  def build[W](spec: Spec[W]): GProgram[Spec[W], Bindings[W]] =
+    val format = spec.format
+    given Value[W] = format.value
+    given Layout[Bindings[W]] = Layout.derived
+    val chunksPerRow = spec.dim / format.chunk
+    val total = spec.rows * chunksPerRow
+    GioProgram[Spec[W], Bindings[W]](
+      layout = s => Bindings(GBuffer(s.rows), GBuffer(s.tableLength), GBuffer(s.rows * s.dim)),
       dispatch = (_, _) => StaticDispatch((ceilDiv(total, 128), 1, 1)),
       workgroupSize = (128, 1, 1),
     ): layout =>
       val idx = GIO.invocationId
       GIO.when(idx < total):
-        val row = idx / quadsPerRow
-        val quad = idx % quadsPerRow
+        val row = idx / chunksPerRow
+        val chunk = idx % chunksPerRow
         val token = GIO.read(layout.tokens.focus(_.at(row)))
-        val value = GIO.read(layout.table.focus(_.at(token * quadsPerRow + quad)))
-        val out = idx * 4
-        def put(offset: Int, component: Float16): Unit =
-          val scaled = if spec.scale == 1.0f then component else (component.asFloat32 * spec.scale).asFloat16
-          GIO.write(layout.output.focus(_.at(out + offset)), scaled)
-        put(0, value.x); put(1, value.y); put(2, value.z); put(3, value.w)
+        val out = GIO.eval(idx * format.chunk)
+        val quads = format
+          .decode(layout.table, token * chunksPerRow + chunk)
+          .flatMap: group =>
+            group.quads.map: codes =>
+              val scaled = group.scale.fold(codes)(codes * _)
+              group.offset.fold(scaled)(offset => scaled + Vec4(offset, offset, offset, offset))
+        quads.zipWithIndex.foreach: (weights, quad) =>
+          val value = GIO.eval(if spec.scale == 1.0f then weights else weights * Float32(spec.scale))
+          def put(offset: Int, component: Float32): Unit =
+            GIO.write(layout.output.focus(_.at(out + (4 * quad + offset))), component.asFloat16)
+          put(0, value.x); put(1, value.y); put(2, value.z); put(3, value.w)
 
 /** RMS normalisation over consecutive groups of `groupSize` elements, multiplied by a per-element weight of length `groupSize`.
   *
@@ -142,63 +156,73 @@ object RmsNormKernel:
           val w = GIO.read(layout.weight.focus(_.at(col))).asFloat32
           GIO.write(layout.output.focus(_.at(base + col)), b.store(x * scale * w))
 
-/** Dense layer `y = W x (+ b)` applied to every row. W is stored row-major as Vec4-packed half floats.
+/** Dense layer `y = W x (+ b)` applied to every row.
   *
-  * A workgroup computes four outputs; its invocations split the input dimension between them and combine through [[Reduce]]. The bounds check in the
-  * inner loop is only generated when the input width is not a multiple of the workgroup's stride.
+  * Generic in how W is stored ([[WeightFormat]]) and in how the result is stored ([[Element]]). A workgroup computes four outputs; its invocations
+  * split the input dimension into the format's chunks and combine through [[Reduce]]. Per chunk the kernel uses the format's structure: a group of
+  * weights `scale * code + offset` contributes `scale * dot(codes, x) + offset * sum(x)`, and `sum(x)` is shared by the four outputs.
+  *
+  * The bounds check in the inner loop is only generated when the number of chunks is not a multiple of the workgroup size.
   */
 object LinearKernel:
-  enum Output:
-    case Half, HalfWithBias, Single
+  case class Spec[W](rows: Int, in: Int, out: Int, format: WeightFormat[W]):
+    require(in % format.rowMultiple == 0, s"linear input width $in must be a multiple of ${format.rowMultiple} for ${format.name} weights")
+    def chunks: Int = in / format.chunk
+    def weightLength: Int = format.length(out.toLong * in)
 
-  case class Spec(rows: Int, in: Int, out: Int, output: Output):
-    require(in % 4 == 0, s"linear input width $in must be divisible by 4")
+    /** Invocations per workgroup: enough for one pass over a row where that is possible. */
+    def block: Int = math.min(Reduce.MaxWorkgroup, math.max(32, Integer.highestOneBit(chunks - 1) * 2))
 
-  case class Bindings(weight: F16x4Buf, input: F16Buf, output: F16Buf) derives Layout
-  case class BiasBindings(weight: F16x4Buf, bias: F16Buf, input: F16Buf, output: F16Buf) derives Layout
-  case class SingleBindings(weight: F16x4Buf, input: F16Buf, output: F32Buf) derives Layout
+  case class Bindings[W, B](weight: GBuffer[RuntimeArray[W]], input: F16Buf, output: GBuffer[RuntimeArray[B]])
+  case class BiasBindings[W, B](weight: GBuffer[RuntimeArray[W]], bias: F16Buf, input: F16Buf, output: GBuffer[RuntimeArray[B]])
 
-  private val Block = 128
   private val UnrollLimit = 32
 
-  private def dispatch(spec: Spec) = StaticDispatch((ceilDiv(spec.out, 4), spec.rows, 1))
+  private def dispatch(spec: Spec[?]) = StaticDispatch((ceilDiv(spec.out, 4), spec.rows, 1))
 
-  private def body(spec: Spec, weight: F16x4Buf, input: F16Buf)(emit: (Int32, Int32, Float32) => GIO ?=> Unit)(using GIO): Unit =
-    val inQuads = spec.in / 4
-    val iterations = ceilDiv(inQuads, Block)
-    val exact = inQuads % Block == 0
+  private def body[W](spec: Spec[W], weight: GBuffer[RuntimeArray[W]], input: F16Buf)(emit: (Int32, Int32, Float32) => GIO ?=> Unit)(using
+    GIO,
+  ): Unit =
+    val format = spec.format
+    val (chunks, block) = (spec.chunks, spec.block)
+    val iterations = ceilDiv(chunks, block)
+    val exact = chunks % block == 0
     val aligned = spec.out % 4 == 0
     val tid: Int32 = GIO.localInvocationId.x
     val workgroup = GIO.workgroupId
     val firstOut = GIO.eval(workgroup.x * 4)
     val inputBase = GIO.eval(workgroup.y * spec.in)
-    def weightBase(offset: Int): Int32 =
+    // number of the first chunk of each of the four weight rows
+    val rowStart = Vector.tabulate(4): offset =>
       val outIdx: Int32 =
         if aligned || offset == 0 then firstOut + offset
         else GIO.branch(firstOut + offset < spec.out, firstOut + offset, firstOut)
-      GIO.eval(outIdx * inQuads)
-    val w0 = weightBase(0)
-    val w1 = weightBase(1)
-    val w2 = weightBase(2)
-    val w3 = weightBase(3)
+      GIO.eval(outIdx * chunks)
+    val ones: Vec4[Float32] = Vec4(1.0f, 1.0f, 1.0f, 1.0f)
 
     val local = GIO.foldRepeat[Vec4[Float32]](iterations, Vec4(0.0f, 0.0f, 0.0f, 0.0f), unroll = iterations <= UnrollLimit): (iter, acc) =>
-      val k: Int32 = tid + iter * Block
+      val k: Int32 = tid + iter * block
       def step(using GIO): Vec4[Float32] =
-        val i = inputBase + k * 4
-        val x = Vec4(
-          GIO.read(input.focus(_.at(i))).asFloat32,
-          GIO.read(input.focus(_.at(i + 1))).asFloat32,
-          GIO.read(input.focus(_.at(i + 2))).asFloat32,
-          GIO.read(input.focus(_.at(i + 3))).asFloat32,
-        )
-        Vec4(
-          acc.x + GIO.read(weight.focus(_.at(w0 + k))).asFloat32.dot(x),
-          acc.y + GIO.read(weight.focus(_.at(w1 + k))).asFloat32.dot(x),
-          acc.z + GIO.read(weight.focus(_.at(w2 + k))).asFloat32.dot(x),
-          acc.w + GIO.read(weight.focus(_.at(w3 + k))).asFloat32.dot(x),
-        )
-      if exact then step else GIO.branch(k < inQuads, step, acc)
+        val first = GIO.eval(inputBase + k * format.chunk)
+        val x = Vector.tabulate(format.chunk / 4): quad =>
+          def at(offset: Int): Float32 = GIO.read(input.focus(_.at(first + (4 * quad + offset)))).asFloat32
+          GIO.eval(Vec4(at(0), at(1), at(2), at(3)))
+        val sums = scala.collection.mutable.Map[(Int, Int), Float32]()
+        def sum(from: Int, count: Int): Float32 =
+          sums.getOrElseUpdate((from, count), GIO.eval(x.slice(from, from + count).map(_.dot(ones)).reduce(_ + _)))
+        def dot(row: Int32): Float32 =
+          var from = 0
+          format
+            .decode(weight, row + k)
+            .map: group =>
+              val start = from
+              from += group.quads.length
+              val codes = group.quads.zipWithIndex.map((quad, i) => quad.dot(x(start + i))).reduce(_ + _)
+              val scaled = group.scale.fold(codes)(_ * codes)
+              group.offset.fold(scaled)(offset => scaled + offset * sum(start, group.quads.length))
+            .reduce(_ + _)
+        Vec4(acc.x + dot(rowStart(0)), acc.y + dot(rowStart(1)), acc.z + dot(rowStart(2)), acc.w + dot(rowStart(3)))
+      if exact then step else GIO.branch(k < chunks, step, acc)
 
     val pending = Reduce.sum4(local)
     GIO.when(tid === 0):
@@ -209,36 +233,30 @@ object LinearKernel:
         else GIO.when(firstOut + offset < spec.out)(emit(row, firstOut + offset, value))
       put(0, total.x); put(1, total.y); put(2, total.z); put(3, total.w)
 
-  def build(spec: Spec): GProgram[Spec, Bindings] =
-    require(spec.output == Output.Half)
-    GioProgram[Spec, Bindings](
-      layout = s => Bindings(GBuffer(s.out * s.in / 4), GBuffer(s.rows * s.in), GBuffer(s.rows * s.out)),
+  def build[W, B](spec: Spec[W])(using b: Element[B]): GProgram[Spec[W], Bindings[W, B]] =
+    given Value[W] = spec.format.value
+    given Value[B] = b.value
+    given Layout[Bindings[W, B]] = Layout.derived
+    GioProgram[Spec[W], Bindings[W, B]](
+      layout = s => Bindings(GBuffer(s.weightLength), GBuffer(s.rows * s.in), GBuffer(s.rows * s.out)),
       dispatch = (_, s) => dispatch(s),
-      workgroupSize = (Block, 1, 1),
+      workgroupSize = (spec.block, 1, 1),
     ): layout =>
       body(spec, layout.weight, layout.input): (row, out, value) =>
-        GIO.write(layout.output.focus(_.at(row * spec.out + out)), value.asFloat16)
+        GIO.write(layout.output.focus(_.at(row * spec.out + out)), b.store(value))
 
-  def buildWithBias(spec: Spec): GProgram[Spec, BiasBindings] =
-    require(spec.output == Output.HalfWithBias)
-    GioProgram[Spec, BiasBindings](
-      layout = s => BiasBindings(GBuffer(s.out * s.in / 4), GBuffer(s.out), GBuffer(s.rows * s.in), GBuffer(s.rows * s.out)),
+  def buildWithBias[W, B](spec: Spec[W])(using b: Element[B]): GProgram[Spec[W], BiasBindings[W, B]] =
+    given Value[W] = spec.format.value
+    given Value[B] = b.value
+    given Layout[BiasBindings[W, B]] = Layout.derived
+    GioProgram[Spec[W], BiasBindings[W, B]](
+      layout = s => BiasBindings(GBuffer(s.weightLength), GBuffer(s.out), GBuffer(s.rows * s.in), GBuffer(s.rows * s.out)),
       dispatch = (_, s) => dispatch(s),
-      workgroupSize = (Block, 1, 1),
+      workgroupSize = (spec.block, 1, 1),
     ): layout =>
       body(spec, layout.weight, layout.input): (row, out, value) =>
         val bias = GIO.read(layout.bias.focus(_.at(out))).asFloat32
-        GIO.write(layout.output.focus(_.at(row * spec.out + out)), (value + bias).asFloat16)
-
-  def buildSingle(spec: Spec): GProgram[Spec, SingleBindings] =
-    require(spec.output == Output.Single)
-    GioProgram[Spec, SingleBindings](
-      layout = s => SingleBindings(GBuffer(s.out * s.in / 4), GBuffer(s.rows * s.in), GBuffer(s.rows * s.out)),
-      dispatch = (_, s) => dispatch(s),
-      workgroupSize = (Block, 1, 1),
-    ): layout =>
-      body(spec, layout.weight, layout.input): (row, out, value) =>
-        GIO.write(layout.output.focus(_.at(row * spec.out + out)), value)
+        GIO.write(layout.output.focus(_.at(row * spec.out + out)), b.store(value + bias))
 
 /** Rotary position embedding of `[rows, heads, headSize]`. `Adjacent` rotates (x[2i], x[2i+1]); `Halves` rotates (x[i], x[i + headSize/2]). */
 object RopeKernel:
