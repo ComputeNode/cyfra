@@ -53,7 +53,7 @@ case class FunctionParam(a: Float32) extends GStruct[FunctionParam]
 @main
 def multiplyByTwo(): Unit =
   VkCyfraRuntime.using:
-    val input = (0 until 256).map(_.toFloat)
+    val input = (0 until 256).map(_.toFloat).toArray
 
     val doubleIt: GFunction[FunctionParam, Float32, Float32] = GFunction: 
       (params: FunctionParam, x: Float32) =>
